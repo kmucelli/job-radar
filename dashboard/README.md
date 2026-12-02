@@ -30,7 +30,6 @@ written by hand in this folder. Node.js is *not* required.
 | Also useful | Why |
 |---|---|
 | A CV in **text-based PDF** (or `.txt` / `.md`) | Keyword extraction reads the PDF text layer. |
-| `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | Optional "Use AI suggestions" for extra keyword variants. Everything else works without it. |
 
 **Starting it by hand**, from this folder: `bun run start` runs the server in
 the foreground; `start-dashboard.cmd` / `start-dashboard.sh` run it with a
@@ -54,7 +53,7 @@ keep-alive loop. Use a different port with `PORT=9000 ./start-dashboard.sh`, or
 
 | Scope | Sources |
 |---|---|
-| Poland | justjoin.it, NoFluffJobs, pracuj.pl, LinkedIn, BulldogJob, 100 employers' own career sites |
+| Poland | justjoin.it, NoFluffJobs, pracuj.pl, LinkedIn, OLX, BulldogJob, employers' own career sites |
 | Germany | LinkedIn, freehire, Arbeitsagentur, Arbeitnow, Himalayas, GermanTechJobs |
 | Netherlands | LinkedIn, freehire, Himalayas, DevITJobs.nl |
 | EU remote | LinkedIn, freehire, Himalayas, Remotive, Arbeitnow, Jobicy, We Work Remotely |
@@ -118,8 +117,9 @@ The expansion also:
   (`inzynier sieci`, `netzwerkadministrator`, `netwerkbeheerder`). They are only
   searched when *Search in* covers that market; outside it they are dimmed.
 
-Every chip's tooltip says why it was added. Everything comes from
-`keyword-map.json` — edit it to add titles, languages or abbreviations.
+Every chip's tooltip says why it was added. General synonyms and translations
+come from `keyword-map.json`; the CV's actual search titles come directly from
+the uploaded text, not from this map or a saved keyword list.
 
 A search runs every selected term; the run button shows the count. One search
 takes at most 100 terms (roughly half an hour on *Everywhere*, as each term is
@@ -240,7 +240,7 @@ All endpoints are local-only.
 | `POST` | `/api/scrape/adhoc` | Scrape user-supplied keywords (at most 100 terms; a longer list is refused, not shortened) |
 | `GET` | `/api/keywords/expand?q=` | Preview keyword expansion (`&scope=PL\|DE\|NL\|EU\|ALL` limits native-language titles) |
 | `GET` | `/api/cv` · `POST /api/cv` | CV metadata / upload |
-| `GET` | `/api/cv/keywords` | Keywords derived from the stored CV (`?force=1` to re-parse) |
+| `GET` | `/api/cv/keywords` | Keywords derived afresh from the current CV |
 | `GET` · `POST` | `/api/job-states` | Application stage and notes |
 
 ---
@@ -254,7 +254,6 @@ Everything is under `dashboard/data/`:
 | `jobs.json` / `jobs.js` | The scraped job list rendered by the dashboard |
 | `job-states.json` | Your application stages and notes |
 | `cv/` | Uploaded CVs (kept, timestamped) |
-| `cv-keywords.json` | Cached keywords extracted from the current CV |
 | `seen.json` | First-seen timestamps, used for the "New" badge |
 | `cache/` | Parsed justjoin / nofluffjobs offer pages, and the LinkedIn / Arbeitsagentur adverts read for language requirements, reused for 72h so a repeat offer costs no request; expired files are pruned each run |
 | `server.log` · `scrape.log` | Logs |

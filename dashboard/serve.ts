@@ -30,12 +30,10 @@ import { fileURLToPath } from "node:url";
 import {
   adhocQueryList,
   expandQuery,
-  expandQuerySmart,
-  llmAvailable,
   MAX_ADHOC_QUERIES,
   MAX_EXPANSIONS,
 } from "./keyword-expand.ts";
-import { cvKeywordsCached, invalidateCvKeywords } from "./cv-keywords.ts";
+import { cvKeywords } from "./cv-keywords.ts";
 import { jobIdentity } from "./job-identity.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -552,10 +550,6 @@ async function handleCvUpload(req: Request): Promise<Response> {
   };
   writeFileSync(join(CVDIR, "current.json"), JSON.stringify(meta, null, 2));
 
-  // The derived-keyword cache is keyed by stored filename; a new CV must not
-  // keep serving the previous CV's keywords.
-  invalidateCvKeywords();
-
   return json({ ok: true, cv: meta });
 }
 
@@ -614,6 +608,7 @@ Bun.serve({
       // argument to a spawned process.
       const scope = (url.searchParams.get("scope") ?? "ALL").toUpperCase();
       if (!SCOPES.includes(scope)) return json({ error: `bad scope '${scope}'` }, 400);
+      if (!cvKeywords().keywords.length) return json({ error: "Upload a text-based CV with job titles before searching." }, 400);
       const started = startScrape(jobage, scope);
       return json({ started, state: scrapeState }, started ? 202 : 409);
     }
@@ -637,7 +632,6 @@ Bun.serve({
     if (p === "/api/keywords/expand" && req.method === "GET") {
       const q = url.searchParams.get("q") ?? "";
       if (!q.trim()) return json({ error: "missing q" }, 400);
-      const useLlm = url.searchParams.get("llm") === "1";
       const max = Math.min(Number(url.searchParams.get("max")) || MAX_EXPANSIONS, 30);
       // Optional: limits native-language titles to the scope's market. Without
       // it every language is returned and the dashboard filters at run time.
@@ -645,10 +639,7 @@ Bun.serve({
       const scope = rawScope === null ? undefined : rawScope.toUpperCase();
       if (scope !== undefined && !SCOPES.includes(scope)) return json({ error: `bad scope '${rawScope}'` }, 400);
       try {
-        const r = useLlm
-          ? await expandQuerySmart(q, { max, useLlm: true, scope })
-          : expandQuery(q, { max, scope });
-        return json({ ...r, llmAvailable: llmAvailable() });
+        return json(expandQuery(q, { max, scope }));
       } catch (e) {
         return json({ error: String(e) }, 500);
       }
@@ -656,9 +647,8 @@ Bun.serve({
 
     // --- CV-derived keywords ------------------------------------------------
     if (p === "/api/cv/keywords" && req.method === "GET") {
-      const force = url.searchParams.get("force") === "1";
       try {
-        return json(cvKeywordsCached({ limit: 12, force }));
+        return json(cvKeywords({ limit: 12 }));
       } catch (e) {
         return json({ error: String(e), keywords: [], empty: true }, 500);
       }
@@ -682,7 +672,6 @@ Bun.serve({
       }
 
       const expand = body?.expand !== false; // default on
-      const useLlm = body?.llm === true;
 
       // Sanitise hard: these strings become CLI arguments to the scraper and,
       // from there, to every portal CLI, so anything outside a job-title
@@ -698,9 +687,7 @@ Bun.serve({
         const out: string[] = [];
         const seen = new Set<string>();
         for (const q of clean) {
-          const r = useLlm
-            ? await expandQuerySmart(q, { useLlm: true, scope })
-            : expandQuery(q, { scope });
+          const r = expandQuery(q, { scope });
           for (const t of r.all) {
             if (seen.has(t)) continue;
             seen.add(t);

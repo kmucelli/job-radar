@@ -1532,7 +1532,7 @@
         const localTime = generatedAtDate ? generatedAtDate.toLocaleString() : 'Unknown';
         const relTime = generatedAtDate ? getRelativeTime(data.generatedAt) : 'Unknown';
         const jobage = data.jobageDays != null ? data.jobageDays : '?';
-        const titleText = (profile.title || 'Professional') + ' | ' + (profile.homeCity || 'Location');
+        const titleText = data.cv ? 'Search based on your current CV' : 'Upload a CV to start searching';
         
         let bannerHtml = '';
         if (isStale) {
@@ -1600,7 +1600,7 @@
             <label class="cv-upload-btn" for="cv-upload-input" title="Choose a file, or drop one anywhere in this box">Upload CV</label>
             ${safe(msgHtml)}
           </div>
-          <div class="cv-disclaimer">Stored for reference only - it does not change your search queries. Edit dashboard/config.json to change what is searched.</div>
+          <div class="cv-disclaimer">Search titles are read from this CV at search time. Upload a text-based PDF or .txt file to change them.</div>
         `;
       };
 
@@ -1716,10 +1716,8 @@
       // ---------------------------------------------------------------------
       // Smart Search panel.
       //
-      // Ad-hoc keyword search with expansion preview. Deliberately separate
-      // from the Scraper panel: that one runs the CURATED queries in
-      // config.json, this one runs whatever is typed here. Neither writes to
-      // config.json, so the scheduled 09:00 run is unaffected either way.
+      // Ad-hoc keyword search with expansion preview. Scheduled searches use
+      // the titles from the current CV instead of the shipped config queries.
       // ---------------------------------------------------------------------
 
       // term -> { expanding, terms:[{term,reason,source}], off:Set<string> }
@@ -1728,8 +1726,6 @@
         expansions: {},
         cv: null,
         cvLoading: false,
-        useLlm: false,
-        llmAvailable: false,
         error: null,
         lastQueries: null,
         open: false,
@@ -1740,9 +1736,7 @@
         jobage: 7,
         // Panel folded to its header, e.g. after scrolling down to the jobs.
         collapsed: false,
-        // CV-derived terms the user has dismissed. Kept separately from
-        // `keywords` because the CV list is regenerated server-side on every
-        // load — without this, a removed suggestion reappears on refresh.
+        // Dismissed suggestions in this page session only.
         cvHidden: [],
         // Scope picked in this panel (null = follow the Scraper's scope). It
         // decides which native-language titles (PL/DE/NL) a run includes.
@@ -1756,11 +1750,8 @@
       // ---------------------------------------------------------------------
       // Persistence.
       //
-      // The keyword list used to live only in memory, so every refresh wiped it
-      // and the whole list had to be retyped. Expansions are stored alongside
-      // the keywords rather than re-fetched on load: they are deterministic for
-      // a given term, and this keeps a reload instant and works with the server
-      // down.
+      // Only panel preferences persist; keywords are derived from the current
+      // CV or entered for this session, never inherited from a previous CV.
       //
       // Sets are not JSON-serialisable, so `off` is persisted as an array and
       // rehydrated below.
@@ -1769,20 +1760,7 @@
 
       const smartSave = () => {
         try {
-          const expansions = {};
-          for (const [kw, ex] of Object.entries(smartState.expansions)) {
-            if (!ex || ex.expanding) continue; // don't persist in-flight state
-            expansions[kw] = {
-              terms: ex.terms || [],
-              off: Array.from(ex.off || []),
-              engine: ex.engine || 0,
-            };
-          }
           localStorage.setItem(SMART_STORE, JSON.stringify({
-            keywords: smartState.keywords,
-            expansions,
-            useLlm: smartState.useLlm,
-            cvHidden: smartState.cvHidden,
             open: smartState.open,
             jobage: smartState.jobage,
             scope: smartState.scope,
@@ -1798,23 +1776,10 @@
           const raw = localStorage.getItem(SMART_STORE);
           if (!raw) return;
           const s = JSON.parse(raw);
-          if (Array.isArray(s.keywords)) smartState.keywords = s.keywords;
-          if (Array.isArray(s.cvHidden)) smartState.cvHidden = s.cvHidden;
-          smartState.useLlm = !!s.useLlm;
           smartState.open = !!s.open;
           const age = Number(s.jobage);
           if (Number.isInteger(age) && age >= 1 && age <= 30) smartState.jobage = age;
           if (typeof s.scope === 'string' && s.scope in SCOPE_LANGS) smartState.scope = s.scope;
-          if (s.expansions && typeof s.expansions === 'object') {
-            for (const [kw, ex] of Object.entries(s.expansions)) {
-              smartState.expansions[kw] = {
-                expanding: false,
-                terms: Array.isArray(ex.terms) ? ex.terms : [],
-                off: new Set(Array.isArray(ex.off) ? ex.off : []),
-                engine: Number(ex.engine) || 0,
-              };
-            }
-          }
         } catch (e) {
           console.warn('smart search: could not restore state', e);
         }
@@ -1831,7 +1796,6 @@
         spelling: 'spelling',
         role: 'title',
         vendor: 'related',
-        llm: 'AI',
       };
       const sourceLabel = (t) =>
         t.source === 'translation' && t.lang ? t.lang.toUpperCase() : (SOURCE_LABEL[t.source] || t.source);
@@ -2025,14 +1989,9 @@
 
           ${smartState.keywords.length
             ? safe(html`<div class="smart-groups">${safe(chips)}</div>`)
-            : safe(html`<div class="smart-sub muted">No keywords yet. Type one above, or pick from your CV below. Your list is saved and restored on refresh.</div>`)}
+            : safe(html`<div class="smart-sub muted">No keywords yet. Type one above, or pick from your current CV below.</div>`)}
 
 
-
-          <label class="smart-check" title="${smartState.llmAvailable ? 'Ask an AI for extra title variants' : 'Set OPENAI_API_KEY or ANTHROPIC_API_KEY to enable'}">
-            <input type="checkbox" id="smart-llm" ${smartState.useLlm ? safe('checked') : ''} ${smartState.llmAvailable ? safe('') : safe('disabled')}>
-            Use AI suggestions ${smartState.llmAvailable ? safe('') : safe('<span class="muted">(no API key)</span>')}
-          </label>
 
           <div class="smart-sec-title">From your CV</div>
           ${safe(cvHtml)}
@@ -3142,9 +3101,15 @@
             if (!res.ok) {
               document.getElementById('cv-panel').innerHTML = renderCVContent(result.error || 'Upload failed', 'error');
             } else {
-              data.cv = result.cv;
+                data.cv = result.cv;
+                profile = {};
               document.getElementById('cv-panel').innerHTML = renderCVContent('Successfully uploaded', 'success');
-              // Remove success message after a bit
+                smartState.keywords = [];
+                smartState.expansions = {};
+                smartState.cvHidden = [];
+                smartState.cv = null;
+                if (smartState.open) smartLoadCv();
+                // Remove success message after a bit
               setTimeout(() => {
                 const panel = document.getElementById('cv-panel');
                 if (panel) panel.innerHTML = renderCVContent();
@@ -3167,7 +3132,7 @@
             if (!res.ok) return;
             const body = await res.json();
             if (!body || body.current === undefined) return;
-            data.cv = body.current;
+              data.cv = body.current;
             const panel = document.getElementById('cv-panel');
             if (panel) {
               panel.innerHTML = renderCVContent();
@@ -3377,15 +3342,13 @@
           smartState.expansions[kw] = { expanding: true, terms: null, off: prevOff, engine: 0 };
           rerenderSmart();
           try {
-            const url = '/api/keywords/expand?q=' + encodeURIComponent(kw) +
-                        (smartState.useLlm ? '&llm=1' : '');
+            const url = '/api/keywords/expand?q=' + encodeURIComponent(kw);
             const res = await fetch(url);
             if (!res.ok) {
               const e = await res.json().catch(() => ({}));
               throw new Error(e.error || 'HTTP ' + res.status);
             }
             const data = await res.json();
-            smartState.llmAvailable = !!data.llmAvailable;
             const terms = data.terms || [];
             const off = new Set([...prevOff].filter(t => terms.some(x => x.term === t)));
             smartState.expansions[kw] = { expanding: false, terms, off, engine: data.engine || 1 };
@@ -3499,7 +3462,6 @@
 
 
 
-          const llm = document.getElementById('smart-llm');
           const ageInput = document.getElementById('smart-jobage');
           const scopeSel = document.getElementById('smart-scope');
           if (scopeSel) {
@@ -3517,14 +3479,6 @@
               if (!Number.isInteger(n) || n < 1 || n > 30) return; // mid-edit / out of range: keep last good value
               smartState.jobage = n;
               smartSave();
-            });
-          }
-          if (llm) {
-            llm.addEventListener('change', () => {
-              smartState.useLlm = llm.checked;
-              smartSave();
-              // Re-expand everything so the displayed list matches the setting.
-              smartState.keywords.forEach(smartExpand);
             });
           }
 
@@ -3600,7 +3554,7 @@
                     headers: { 'content-type': 'application/json' },
                     // Expansion already happened in the preview above, so the
                     // server must not expand a second time.
-                    body: JSON.stringify({ queries: terms, expand: false, llm: false }),
+                    body: JSON.stringify({ queries: terms, expand: false }),
                   },
                 );
                 if (res.status === 409) { startScrapePoll(); return; }

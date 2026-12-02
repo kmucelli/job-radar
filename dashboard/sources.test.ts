@@ -7,9 +7,22 @@ import {
   mapEures,
   mapJobicy,
   parseBulldogjobPage,
+  parseOlxPage,
   parseWwrRss,
   withinDays,
 } from "./sources.ts";
+
+test("OLX cards map to real job links without treating the query as a match", () => {
+  // Given a server-rendered OLX job card.
+  const page = `<div class="jobs-ad-card"><a data-testid="card-title-link" href="/oferta/praca/geodeta-CID4-ID123.html?search_reason=organic"><h4>Geodeta / Geodetka</h4></a><p><a href="/firma/acme">Acme Geodezja</a></p><span class="css-pnkc9g"><span>Kraków</span></span><p>Umowa o pracę</p></div>`;
+  // When the public category page is read.
+  const [job] = parseOlxPage(page);
+  // Then the advert, not a search page or a stale query, is linked.
+  expect(job.url).toBe("https://www.olx.pl/oferta/praca/geodeta-CID4-ID123.html");
+  expect(job.company).toBe("Acme Geodezja");
+  expect(job.title).toBe("Geodeta / Geodetka");
+  expect(job.location).toBe("Kraków");
+});
 
 const DAY = 86_400_000;
 

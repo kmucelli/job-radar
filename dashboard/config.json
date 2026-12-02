@@ -281,6 +281,13 @@
     }
   },
   "apiSources": {
+    "olx": {
+      "enabled": true,
+      "region": "PL",
+      "scopes": ["PL"],
+      "endpoint": "https://www.olx.pl/praca",
+      "_note": "Public OLX job category pages; queries are derived from the uploaded CV at run time, capped at six pages per run. OLX's /api and /rss paths are disallowed by robots.txt."
+    },
     "remotive": {
       "enabled": true,
       "region": "EU",

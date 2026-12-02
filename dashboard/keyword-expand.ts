@@ -14,12 +14,11 @@
  * its queries from config.json and is not affected — see scrape-daily.ts.
  */
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const HERE = import.meta.dir;
 const MAP_FILE = join(HERE, "keyword-map.json");
-const CACHE_FILE = join(HERE, "data", "keyword-cache.json");
 
 /** Hard ceiling on expansions per query. Each term becomes real HTTP traffic
  *  against every enabled portal, so this is a cost guard, not a style choice. */
@@ -62,8 +61,7 @@ export interface Expansion {
     | "synonym"
     | "role"
     | "translation"
-    | "vendor"
-    | "llm";
+    | "vendor";
   /** Set on translations: the market the title belongs to. */
   lang?: Lang;
 }
@@ -615,119 +613,5 @@ export function expandMany(queries: string[], opts: { max?: number; scope?: stri
 }
 
 // ---------------------------------------------------------------------------
-// Optional LLM enrichment.
-//
-// Off unless an API key is present. Results are cached to disk permanently so
-// the same query never costs twice, and a failure degrades to the offline map
-// rather than breaking the search.
+// Smart expansion uses the query and the general synonym map, not an API key.
 // ---------------------------------------------------------------------------
-
-function readCache(): Record<string, string[]> {
-  try {
-    return existsSync(CACHE_FILE) ? JSON.parse(readFileSync(CACHE_FILE, "utf8")) : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeCache(c: Record<string, string[]>) {
-  try {
-    writeFileSync(CACHE_FILE, JSON.stringify(c, null, 2));
-  } catch {
-    /* cache is an optimisation; failing to persist must not break a search */
-  }
-}
-
-export function llmAvailable(): boolean {
-  return Boolean(process.env.OPENAI_API_KEY || process.env.ANTHROPIC_API_KEY);
-}
-
-/**
- * Ask an LLM for extra title variants. Returns [] when no key is configured,
- * on any network/parse error, or on a non-200 — never throws.
- */
-export async function llmExpand(query: string, max = 8): Promise<string[]> {
-  const key = normalize(query);
-  const cache = readCache();
-  if (cache[key]) return cache[key];
-  if (!llmAvailable()) return [];
-
-  const prompt =
-    `List up to ${max} alternative job titles that an employer might use for a role ` +
-    `equivalent to "${query}", in IT networking/data centre/infrastructure. ` +
-    `Include common abbreviations and regional variants. ` +
-    `Reply with ONLY a JSON array of lowercase strings, no prose.`;
-
-  try {
-    let text = "";
-    if (process.env.ANTHROPIC_API_KEY) {
-      const r = await fetch("https://api.anthropic.com/v1/messages", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-api-key": process.env.ANTHROPIC_API_KEY!,
-          "anthropic-version": "2023-06-01",
-        },
-        body: JSON.stringify({
-          model: "claude-3-5-haiku-latest",
-          max_tokens: 300,
-          messages: [{ role: "user", content: prompt }],
-        }),
-        signal: AbortSignal.timeout(20_000),
-      });
-      if (!r.ok) return [];
-      text = (await r.json())?.content?.[0]?.text ?? "";
-    } else {
-      const r = await fetch("https://api.openai.com/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-        },
-        body: JSON.stringify({
-          model: "gpt-4o-mini",
-          max_tokens: 300,
-          messages: [{ role: "user", content: prompt }],
-        }),
-        signal: AbortSignal.timeout(20_000),
-      });
-      if (!r.ok) return [];
-      text = (await r.json())?.choices?.[0]?.message?.content ?? "";
-    }
-
-    const m = text.match(/\[[\s\S]*\]/);
-    if (!m) return [];
-    const arr = JSON.parse(m[0]);
-    if (!Array.isArray(arr)) return [];
-    const clean = arr.map(normalize).filter(Boolean).slice(0, max);
-    cache[key] = clean;
-    writeCache(cache);
-    return clean;
-  } catch {
-    return [];
-  }
-}
-
-/** Offline expansion, optionally topped up by the LLM. Native-language titles
- *  stay last and do not count against the cap. */
-export async function expandQuerySmart(
-  query: string,
-  opts: { max?: number; useLlm?: boolean; scope?: string } = {},
-): Promise<ExpandResult> {
-  const base = expandQuery(query, opts);
-  if (!opts.useLlm || !llmAvailable()) return base;
-
-  const max = opts.max ?? MAX_EXPANSIONS;
-  const offline = base.terms.filter((t) => t.source !== "translation");
-  const native = base.terms.filter((t) => t.source === "translation");
-  const have = new Set(base.all);
-  for (const t of await llmExpand(query)) {
-    if (offline.length >= max) break;
-    if (have.has(t)) continue;
-    have.add(t);
-    offline.push({ term: t, reason: "AI suggestion", source: "llm" });
-  }
-  base.terms = [...offline, ...native];
-  base.all = base.terms.map((t) => t.term);
-  return base;
-}

@@ -101,6 +101,20 @@
 
   "synonyms": [
     {
+      "_group": "land surveying",
+      "terms": ["surveyor", "land surveyor", "assistant surveyor"],
+      "pl": ["geodeta", "asystent geodety"],
+      "de": ["vermessungsingenieur"],
+      "nl": ["landmeter"]
+    },
+    {
+      "_group": "geospatial analysis",
+      "terms": ["geoinformatics specialist", "geospatial data analyst", "gis analyst", "gis specialist"],
+      "pl": ["specjalista gis", "analityk gis"],
+      "de": ["gis spezialist"],
+      "nl": ["gis specialist"]
+    },
+    {
       "_group": "network engineering core",
       "terms": [
         "network engineer",

@@ -212,6 +212,58 @@ export async function fetchBulldogjob(endpoint: string, filters: string[], gapMs
   return { results: out, error };
 }
 
+/** OLX's public job category renders cards server-side; /api and /rss are blocked by robots.txt. */
+export function parseOlxPage(html: string): RawJob[] {
+  if (!html.includes("jobs-ad-card")) throw new Error("no OLX job cards - page shape may have changed");
+  const out: RawJob[] = [];
+  for (const card of html.split(/class="[^"]*jobs-ad-card\b/).slice(1)) {
+    const body = card.split(/class="[^"]*jobs-ad-card\b|class="[^"]*card-footer\b/)[0];
+    const link = body.match(/<a[^>]*data-testid="card-title-link"[^>]*href="([^"]+)"[^>]*>\s*<h4[^>]*>([\s\S]*?)<\/h4>/);
+    if (!link || !link[1].startsWith("/oferta/praca/")) continue;
+    const url = new URL(decodeEntities(link[1]), "https://www.olx.pl");
+    url.search = "";
+    const company = body.split(/class="css-1j878cv"/)[0].match(/<p[^>]*>\s*(?:<a[^>]*>)?([^<]+)(?:<\/a>)?\s*<\/p>/);
+    const location = body.match(/<span[^>]*class="[^"]*css-pnkc9g[^\"]*"[^>]*>\s*<span[^>]*>([^<]+)<\/span>/);
+    const salary = body.match(/(?:\d[\d\s]*\s*-\s*)?\d[\d\s]*\s*zł\s*\/\s*(?:mies|godz)/i);
+    const contract = body.match(/Umowa o pracę|Umowa zlecenie|Samozatrudnienie|Współpraca B2B/i);
+    const remote = /Praca zdalna/.test(body);
+    out.push({
+      id: url.pathname,
+      title: htmlToText(link[2]),
+      company: company ? htmlToText(company[1]) : "—",
+      url: url.toString(),
+      location: location ? htmlToText(location[1]) : "Poland",
+      salary: salary ? htmlToText(salary[0]) : null,
+      date: null, // OLX exposes refresh dates, not reliable publication dates.
+      technologies: [],
+      description: "",
+      remote,
+      contractTypes: contract ? [contract[0]] : [],
+      postingLanguage: "polish",
+    });
+  }
+  return out;
+}
+
+export async function fetchOlx(endpoint: string, queries: string[], jobageDays: number): Promise<SourceResult> {
+  const out: RawJob[] = [];
+  const seen = new Set<string>();
+  let error: string | undefined;
+  // A free-text URL is one real page request per title. Keep this gentle.
+  for (const q of queries.slice(0, 6)) {
+    try {
+      const path = encodeURIComponent(q.trim().replace(/\s+/g, "-"));
+      const r = await request(`${endpoint.replace(/\/+$/, "")}/q-${path}/`, { headers: { Accept: "text/html" } });
+      if (r.ok) addUnique(out, seen, parseOlxPage(r.text).filter((j) => withinDays(j.date, jobageDays)));
+      else error = `HTTP ${r.status} on ${q}`;
+    } catch (e) {
+      error = `${q}: ${msg(e)}`;
+    }
+    await sleep(1000);
+  }
+  return { results: out, error };
+}
+
 // ---------------------------------------------------------------------------
 // EURES (europa.eu)
 // ---------------------------------------------------------------------------

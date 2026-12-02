@@ -6,18 +6,16 @@
  * Only text-based PDFs are supported — a scanned/image CV yields no text and
  * the caller degrades to an empty keyword list.
  *
- * Results are cached to data/cv-keywords.json keyed by the stored filename, so
- * a CV is parsed once per upload rather than on every scrape.
+ * Keywords are derived from the current CV on each request, never persisted.
  */
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { inflateSync, inflateRawSync } from "node:zlib";
 import { join } from "node:path";
-import { normalize, loadMap } from "./keyword-expand.ts";
+import { normalize } from "./keyword-expand.ts";
 
 const HERE = import.meta.dir;
 const CVDIR = join(HERE, "data", "cv");
-const CACHE = join(HERE, "data", "cv-keywords.json");
 
 export interface CvKeyword {
   term: string;
@@ -390,7 +388,8 @@ export function readCvText(): { file: string | null; text: string } {
 /** Role nouns that make a phrase a plausible job title. */
 const ROLE_NOUNS = [
   "engineer", "architect", "consultant", "specialist", "administrator",
-  "developer", "analyst", "manager", "lead", "technician",
+  "developer", "analyst", "manager", "lead", "technician", "surveyor",
+  "geodesist", "cartographer", "designer", "coordinator", "scientist",
 ];
 
 /** Words that must never start a mined title (CV prose artefacts). */
@@ -419,13 +418,15 @@ const NOT_A_TITLE = [
  */
 export function mineTitles(text: string): Map<string, number> {
   const found = new Map<string, number>();
-  const lines = text.split(/[\n•\u2022|;]+/);
+  // PDF text runs often split in the middle of a title ("Land\nSurveyor").
+  // Sentence and bullet boundaries are meaningful; run boundaries are not.
+  const lines = text.replace(/\s*\n\s*/g, " ").split(/[•\u2022|;,.!?]+|\s+or\s+/i);
 
   for (const raw of lines) {
     // Trailing abbreviation dots ("Infra.") would otherwise survive into the
     // query string and match nothing.
     const line = normalize(raw).replace(/\.(?=\s|$)/g, "");
-    if (!line || line.length > 120) continue;
+    if (!line) continue;
     const words = line.split(" ").filter(Boolean);
 
     for (let i = 0; i < words.length; i++) {
@@ -433,12 +434,17 @@ export function mineTitles(text: string): Map<string, number> {
       // Take up to 4 words of context before the role noun. Real CV titles run
       // long ("solution validation services consulting engineer"), and stopping
       // at 3 clipped them into generic stubs.
-      for (let n = 1; n <= 4; n++) {
+      // One-word roles are valid search terms too (e.g. "Surveyor").
+      if (words[i].length >= 6 && !["engineer", "analyst", "specialist", "manager", "developer", "consultant"].includes(words[i])) {
+        found.set(words[i], (found.get(words[i]) ?? 0) + 1);
+      }
+      for (let n = 1; n <= 3; n++) {
         const start = i - n;
         if (start < 0) break;
-        if (STOP_STARTS.has(words[start])) continue;
+        if (STOP_STARTS.has(words[start]) || /\d/.test(words[start])) continue;
         const phrase = words.slice(start, i + 1).join(" ");
-        if (phrase.length < 6 || /\d/.test(phrase)) continue;
+        if (phrase.length < 6 || /\d/.test(phrase) ||
+            words.slice(start, i).some((w) => STOP_STARTS.has(w) || /^(objective|vitae|curriculum|experience|skills|seeking|as|assistant)$/i.test(w))) continue;
         if (NOT_A_TITLE.some((re) => re.test(phrase))) continue;
         found.set(phrase, (found.get(phrase) ?? 0) + 1);
       }
@@ -475,26 +481,6 @@ export function mineTitles(text: string): Map<string, number> {
  * "cisco network engineer" is a real posting; "vxlan network engineer" is not —
  * VXLAN belongs in the description, so pairing on it wastes a query.
  */
-const TECH_PRIORITY = [
-  "cisco", "aci", "data center", "nexus", "ucs", "python",
-  "ansible", "terraform", "nx-os", "firepower", "bgp",
-];
-
-/** Technology tokens from the curated map that actually appear in the CV. */
-function mineTech(text: string): string[] {
-  const map = loadMap();
-  const hay = normalize(text);
-  const hits: string[] = [];
-  for (const token of Object.keys(map._vendorHints ?? {})) {
-    if (hay.includes(normalize(token))) hits.push(token);
-  }
-  const rank = (t: string) => {
-    const i = TECH_PRIORITY.indexOf(t);
-    return i < 0 ? TECH_PRIORITY.length : i;
-  };
-  return hits.sort((a, b) => rank(a) - rank(b));
-}
-
 /**
  * Produce ranked search keywords for the CV on file.
  *
@@ -520,11 +506,7 @@ export function cvKeywords(opts: { limit?: number } = {}): CvKeywordResult {
  * target: padding it with near-duplicates was the bulk of a run's requests.
  */
 export function keywordsFromText(text: string, limit = 12): CvKeyword[] {
-  const map = loadMap();
-  const knownTerms = new Set(map.synonyms.flatMap((g) => g.terms.map(normalize)));
-
   const titles = mineTitles(text);
-  const tech = mineTech(text);
   const scored = new Map<string, CvKeyword>();
 
   const put = (term: string, score: number, reason: string, source: CvKeyword["source"]) => {
@@ -534,63 +516,27 @@ export function keywordsFromText(text: string, limit = 12): CvKeyword[] {
     if (!prev || prev.score < score) scored.set(t, { term: t, score, reason, source });
   };
 
-  // A known role family is the searchable form of a role. A mined phrase that
-  // is only a fragment of one ("consulting engineer" of "technical consulting
-  // engineer") or an over-specific extension of one ("dc aci technical
-  // consulting engineer") searches the same postings worse; a one-off phrase
-  // that names no family ("it specialist", from an old junior role) mostly
-  // finds noise. Neither earns a sweep of every portal.
-  const families = [...titles.keys()].filter((p) => knownTerms.has(p));
+  // Search the titles actually written in this CV; no predefined profession,
+  // employer, or technology is allowed to supply a search term.
   for (const [phrase, count] of titles) {
-    // Known role families are far more likely to be real, searchable titles
-    // than an arbitrary phrase that happens to end in "engineer".
-    const known = knownTerms.has(phrase);
-    if (!known) {
-      if (count < 2) continue;
-      if (families.some((f) => f.endsWith(` ${phrase}`) || phrase.endsWith(` ${f}`))) continue;
-    }
     const words = phrase.split(" ").length;
-    const score = count * 10 + (known ? 40 : 0) + (words >= 2 ? 10 : 0);
-    put(phrase, score, known ? `in CV ${count}x, known role family` : `in CV ${count}x`, "title");
-  }
-
-  // Pair the strongest BROAD role families (two words) with the CV's
-  // technologies: "cisco network engineer" narrows hundreds of "network
-  // engineer" postings to the relevant ones. A longer family title is already
-  // specific, and prefixing it ("aci technical consulting engineer") only
-  // produced near-duplicate sweeps that found nothing new.
-  const topFamilies = Array.from(scored.values())
-    .filter((k) => knownTerms.has(k.term) && k.term.split(" ").length <= 2)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 5);
-  for (const fam of topFamilies) {
-    tech.slice(0, 6).forEach((t, i) => {
-      if (fam.term.includes(normalize(t))) return;
-      // Decay by the technology's own priority so "cisco network engineer"
-      // outranks "ansible network engineer" instead of the two tying and being
-      // separated alphabetically.
-      put(`${t} ${fam.term}`, fam.score - 5 - i, `CV skill "${t}" + ${fam.term}`, "role+tech");
-    });
+    if (words === 1 && count < 2) continue;
+    if (words > 2 && titles.has(phrase.split(" ").slice(1).join(" "))) continue;
+    const score = count * 10 + (words >= 2 ? 15 : 0);
+    put(phrase, score, `role in CV ${count}x`, "title");
   }
 
   // Diversify before truncating: cap each base title so the list spans
   // different role families instead of one title plus its tech-prefixed clones
   // (base + its single best pairing).
-  const MAX_PER_BASE = 2;
-  const perBase = new Map<string, number>();
-  const baseOf = (k: CvKeyword) =>
-    k.source === "role+tech" ? k.term.split(" ").slice(1).join(" ") : k.term;
-
   const ranked = Array.from(scored.values()).sort(
     (a, b) => b.score - a.score || a.term.localeCompare(b.term),
   );
 
   const keywords: CvKeyword[] = [];
   for (const k of ranked) {
-    const b = baseOf(k);
-    const n = perBase.get(b) ?? 0;
-    if (n >= MAX_PER_BASE) continue;
-    perBase.set(b, n + 1);
+    // Keep distinct long titles, but not every trailing fragment of one.
+    if (k.term.split(" ").length > 1 && ranked.some((other) => other !== k && other.term.endsWith(` ${k.term}`) && other.term.split(" ").length <= 3)) continue;
     keywords.push(k);
     if (keywords.length >= limit) break;
   }
@@ -598,39 +544,11 @@ export function keywordsFromText(text: string, limit = 12): CvKeyword[] {
 }
 
 // ---------------------------------------------------------------------------
-// Cache, so the CV is parsed once per upload rather than on every scrape.
+// Compatibility name for existing callers; no keyword data is written to disk.
 // ---------------------------------------------------------------------------
 
 /**
  * Version of the selection logic. A cache written by another version is
  * recomputed, so a change here reaches the next scrape without a re-upload.
  */
-const CV_KEYWORDS_ENGINE = 2;
-
-export function cvKeywordsCached(opts: { limit?: number; force?: boolean } = {}): CvKeywordResult {
-  const { file } = readCvText();
-  if (!opts.force && existsSync(CACHE)) {
-    try {
-      const c = JSON.parse(readFileSync(CACHE, "utf8"));
-      if (c?.cvFile && c.cvFile === file && c.engine === CV_KEYWORDS_ENGINE) return c as CvKeywordResult;
-    } catch {
-      /* corrupt cache — recompute */
-    }
-  }
-  const res = cvKeywords(opts);
-  try {
-    writeFileSync(CACHE, JSON.stringify({ ...res, engine: CV_KEYWORDS_ENGINE }, null, 2));
-  } catch {
-    /* cache is an optimisation only */
-  }
-  return res;
-}
-
-/** Invalidate the cache — call after a new CV upload. */
-export function invalidateCvKeywords() {
-  try {
-    if (existsSync(CACHE)) writeFileSync(CACHE, "{}");
-  } catch {
-    /* non-fatal */
-  }
-}
+export const cvKeywordsCached = cvKeywords;

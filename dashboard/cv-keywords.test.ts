@@ -8,34 +8,27 @@
 import { expect, test } from "bun:test";
 import { keywordsFromText } from "./cv-keywords.ts";
 
-// The shape of the CV on file: one current title held twice, two Cisco-internal
-// Tier titles, a one-off junior role, and a skills section.
-const cv = [
-  "Senior Network Engineer (CCIE #69110) with strong expertise in Cisco technologies.",
-  "Data Center & SDN — Cisco ACI (Multi-Pod / Multi-Site), Cisco NDO/NDFC, VXLAN EVPN Fabrics, Cisco NX-OS, Nexus, Cisco UCS",
-  "Automation — Python scripting, Terraform, Ansible",
-  "Sr. Solution Validation Services Consulting Engineer, Cisco Systems, Inc.",
-  "Solution Validation Services Consulting Engineer, Cisco Systems, Inc.",
-  "DC ACI Technical Consulting Engineer – Tier 2, Cisco Systems, Inc.",
-  "DC Infra. Technical Consulting Engineer – Tier 1, Cisco Systems, Inc.",
-  "IT Specialist (NOC) – ShortCut.al/Rally.ca",
-].join("\n");
-
-const terms = keywordsFromText(cv, 12).map((k) => k.term);
-
-test("keeps the CV's role families and the best narrowing of a broad one", () => {
-  expect(terms).toContain("technical consulting engineer");
-  expect(terms).toContain("network engineer");
-  expect(terms).toContain("cisco network engineer");
+test("derives titles across broken PDF lines without borrowing a previous CV's profession", () => {
+  // Given a geospatial CV with word boundaries split by PDF text runs.
+  const cv = "Surveyor experienced in field surveying. Seeking work as Land\nSurveyor, Geoinformatics Specialist, or Geospatial Data Analyst.\nExperience: Assistant Surveyor";
+  // When titles are mined.
+  const terms = keywordsFromText(cv).map((k) => k.term);
+  // Then every search title belongs to this CV, not the previously shipped network profile.
+  expect(terms).toContain("land surveyor");
+  expect(terms).toContain("geoinformatics specialist");
+  expect(terms).toContain("geospatial data analyst");
+  expect(terms).not.toContain("network engineer");
 });
 
-test("drops fragments, over-specific extensions and one-off titles", () => {
-  expect(terms).not.toContain("consulting engineer"); // fragment of a family title
-  expect(terms).not.toContain("dc aci technical consulting engineer"); // extension, seen once
-  expect(terms).not.toContain("it specialist"); // one-off, no family
-});
-
-test("does not prefix a specific title with technologies, or pad to the limit", () => {
-  expect(terms.some((t) => /^(cisco|aci|nexus|ucs) technical consulting engineer$/.test(t))).toBe(false);
-  expect(terms.length).toBeLessThan(12);
+test("changing the CV changes the titles without a keyword cache", () => {
+  // Given unrelated CVs.
+  const survey = "Surveyor. Assistant Surveyor. Land Surveyor.";
+  const network = "Network Engineer. Network Engineer.";
+  // When each is parsed.
+  const first = keywordsFromText(survey).map((k) => k.term);
+  const second = keywordsFromText(network).map((k) => k.term);
+  // Then each reflects only its own text.
+  expect(first).toContain("land surveyor");
+  expect(second).toContain("network engineer");
+  expect(second).not.toContain("surveyor");
 });

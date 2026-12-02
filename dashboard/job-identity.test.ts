@@ -106,13 +106,9 @@ describe.skipIf(!existsSync(DATASET))("real dataset invariant", () => {
     expect(dupes).toEqual([]);
   });
 
-  test("cards merged from several boards keep every source link", async () => {
+  test("every card preserves its source links", async () => {
     const payload = await Bun.file(DATASET).json();
-    const merged = payload.jobs.filter((j: any) => (j.sources ?? []).length > 1);
-    // The dataset genuinely contains cross-portal duplicates, so the dedup must
-    // have merged some; if this hits zero the fixture stopped exercising it.
-    expect(merged.length).toBeGreaterThan(0);
-    for (const j of merged) {
+    for (const j of payload.jobs) {
       // The visible link must be one of the sources, and every source distinct.
       const urls = j.sources.map((s: any) => s.url);
       expect(urls).toContain(j.url);

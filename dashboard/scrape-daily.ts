@@ -22,8 +22,10 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { jobIdentity } from "./job-identity.ts";
 import { languageRequirements, LANGUAGE_FORMS, LANGUAGE_LABELS, type LanguageReq } from "./language-req.ts";
-import { fetchBulldogjob, fetchDevitJobs, fetchEures, fetchJobicy, fetchWeWorkRemotely } from "./sources.ts";
+import { fetchBulldogjob, fetchDevitJobs, fetchEures, fetchJobicy, fetchOlx, fetchWeWorkRemotely } from "./sources.ts";
 import { fetchCareers, loadCompanies, summarizeCareers } from "./careers.ts";
+import { cvKeywords, readCvText } from "./cv-keywords.ts";
+import { expandQuery } from "./keyword-expand.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "..");
@@ -1340,7 +1342,7 @@ function pruneDetailCache(root: string, maxAgeMs = 72 * 3600_000): number {
  */
 async function loadCvAlignment(cfg: Cfg): Promise<CvAlignment | null> {
   try {
-    const { readCvText, mineTitles, keywordsFromText } = await import("./cv-keywords.ts");
+    const { mineTitles, keywordsFromText } = await import("./cv-keywords.ts");
     const text = readCvText().text;
     const roleTitles = keywordsFromText(text)
       .filter((k) => k.source === "title")
@@ -1354,6 +1356,42 @@ async function loadCvAlignment(cfg: Cfg): Promise<CvAlignment | null> {
 
 async function main() {
   const cfg = loadConfig();
+  const cvText = readCvText().text;
+  const cvTerms = cvKeywords({ limit: CV_KEYWORD_LIMIT }).keywords.map((k) => k.term);
+  const cvSearchTerms = [...new Set(cvTerms.flatMap((term) => [
+    term,
+    ...expandQuery(term).terms.filter((t) => t.source === "translation").map((t) => t.term),
+  ]))];
+  if (!cvTerms.length && !argVal("--queries") && !args.includes("--rescore")) {
+    console.error("Upload a text-based CV before searching; no job titles could be extracted.");
+    process.exitCode = 1;
+    return;
+  }
+  if (cvTerms.length) {
+    // The shipped config's network-specific weights and veto lists belong to
+    // another person's CV. Build the relevance contract from this CV instead.
+    cfg.scoring.positive = Object.fromEntries(cvSearchTerms.map((term) => [term, 40]));
+    cfg.scoring.negative = {};
+    cfg.scoring.onDomainTitle = cvSearchTerms;
+    cfg.scoring.weakOnDomainTitle = [];
+    cfg.scoring.offDomainTitle = [];
+    cfg.scoring.hardOffDomainTitle = [];
+    cfg.scoring.supportingTerms = [];
+    cfg.scoring.contextRequired = {};
+    cfg.scoring.cvAlignment = undefined;
+    cfg.scoring.highFitThreshold = 55;
+    cfg.scoring.mediumFitThreshold = 20;
+    // Board titles are often localized ("geodeta" for "surveyor"). Give
+    // one CV-backed role title enough weight for a valid medium match.
+    cfg.scoring.neutralTitleMinDomainScore = 20;
+    cfg.profile.name = "";
+    cfg.profile.title = cvTerms[0];
+    cfg.profile.homeCity = cvText.match(/\bLOCATION\s*:\s*([^\n]+)/i)?.[1]?.trim() ?? "";
+    cfg.profile.languages = Object.fromEntries(
+      [...cvText.matchAll(/\b(Polish|English|Albanian|Italian|German|Dutch|French)\s*[-:]\s*(Advanced|Proficient|Elementary|C[12]|B[12]|A[12])/gi)]
+        .map(([, lang, level]) => [lang.toLowerCase(), level.toLowerCase() === "advanced" || level.toLowerCase() === "proficient" ? "C1" : level.toLowerCase() === "elementary" ? "A1" : level.toUpperCase()]),
+    );
+  }
   const jobage = argVal("--jobage") ?? String(cfg.jobageDays);
 
   // Ad-hoc override: a comma-separated list replaces the configured queries.
@@ -1371,8 +1409,7 @@ async function main() {
   // were never searched when scraping from the UI.
   if (!args.includes("--no-cv-keywords")) {
     try {
-      const { cvKeywordsCached } = await import("./cv-keywords.ts");
-      const res = cvKeywordsCached({ limit: CV_KEYWORD_LIMIT });
+      const res = cvKeywords({ limit: CV_KEYWORD_LIMIT });
       // Slice explicitly: the cache ignores `limit` and holds whatever list the
       // last caller wrote (the UI's 12), so the count was previously undefined.
       cvExtra = res.keywords.slice(0, CV_KEYWORD_LIMIT).map((k) => k.term);
@@ -1394,7 +1431,7 @@ async function main() {
     );
   }
 
-  const skippedQueries = applyQueryOverrides(cfg, queryOverride, cvExtra, cvAlign);
+  const skippedQueries = applyQueryOverrides(cfg, queryOverride ?? cvSearchTerms, [], cvAlign);
   if (queryOverride) console.log(`Ad-hoc queries: ${queryOverride.join(", ")}`);
   if (skippedQueries.length) {
     console.log(`Skipped queries the title gate would reject: ${skippedQueries.join(", ")}`);
@@ -1697,6 +1734,8 @@ async function main() {
         Number(jobage),
         sc.limit ?? 20,
       );
+    } else if (kind === "olx") {
+      res = await fetchOlx(sc.endpoint, sc.queries ?? [], Number(jobage));
     } else if (kind === "bulldogjob") {
       res = await fetchBulldogjob(sc.endpoint, sc.filters ?? []);
     } else if (kind === "eures") {
@@ -1763,7 +1802,7 @@ async function main() {
   // relay a title and link out, so they lose. An employer's own career site is
   // the original listing, so it outranks every relay. Anything unlisted sorts last.
   const PORTAL_RANK = [
-    "justjoin", "nofluffjobs", "pracuj", "bulldogjob", "careers",
+    "justjoin", "nofluffjobs", "pracuj", "olx", "bulldogjob", "careers",
     "linkedin", "linkedinDe", "linkedinNl", "linkedinEu",
     "arbeitsagentur", "eures", "germantechjobs", "devitjobsNl", "arbeitnow", "adzuna",
     "freehire", "freehireDe", "freehireNl",
@@ -1815,7 +1854,7 @@ async function main() {
 
   // Stamp the portal-independent key onto every card so the dashboard can match
   // saved pipeline state without depending on a URL that changes between runs.
-  for (const j of collapsed.values()) j.identity = jobIdentity(j.company, j.title);
+  for (const j of collapsed.values()) j.identity = jobIdentity(j.company, j.title) || canonKey(j.url);
 
   let all = [...collapsed.values()].sort(
     (a, b) => Number(b.isNew) - Number(a.isNew) || b.score - a.score,
@@ -1870,7 +1909,7 @@ async function main() {
     }
 
     const prevPath = join(DATA, "jobs.json");
-    if (existsSync(prevPath)) {
+    if (existsSync(prevPath) && !cvTerms.length) {
       try {
         const prev = JSON.parse(readFileSync(prevPath, "utf8"));
         const seenUrls = new Set(all.map((j) => canonKey(j.url)));
@@ -2002,6 +2041,23 @@ async function main() {
  */
 async function rescore() {
   const cfg = loadConfig();
+  const cvTerms = cvKeywords().keywords.map((k) => k.term);
+  if (cvTerms.length) {
+    const titles = [...new Set(cvTerms.flatMap((term) => [term,
+      ...expandQuery(term).terms.filter((t) => t.source === "translation").map((t) => t.term),
+    ]))];
+    cfg.scoring.positive = Object.fromEntries(titles.map((term) => [term, 40]));
+    cfg.scoring.negative = {};
+    cfg.scoring.onDomainTitle = titles;
+    cfg.scoring.offDomainTitle = [];
+    cfg.scoring.hardOffDomainTitle = [];
+    cfg.scoring.weakOnDomainTitle = [];
+    cfg.scoring.supportingTerms = [];
+    cfg.scoring.contextRequired = {};
+    cfg.scoring.cvAlignment = undefined;
+    cfg.scoring.highFitThreshold = 55;
+    cfg.scoring.neutralTitleMinDomainScore = 20;
+  }
   const cvAlign = await loadCvAlignment(cfg);
   const path = join(DATA, "jobs.json");
   const payload = JSON.parse(readFileSync(path, "utf8"));
