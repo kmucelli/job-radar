@@ -1750,8 +1750,9 @@
       // ---------------------------------------------------------------------
       // Persistence.
       //
-      // Only panel preferences persist; keywords are derived from the current
-      // CV or entered for this session, never inherited from a previous CV.
+      // Panel preferences, the keyword list and its expansions (with the
+      // user's deselections) persist across reloads. Uploading a new CV
+      // empties the list, so keywords are never inherited from an older CV.
       //
       // Sets are not JSON-serialisable, so `off` is persisted as an array and
       // rehydrated below.
@@ -1764,6 +1765,11 @@
             open: smartState.open,
             jobage: smartState.jobage,
             scope: smartState.scope,
+            keywords: smartState.keywords,
+            // Finished expansions only; `off` (deselected terms) as an array.
+            expansions: Object.fromEntries(Object.entries(smartState.expansions)
+              .filter(([, ex]) => ex && !ex.expanding && Array.isArray(ex.terms))
+              .map(([kw, ex]) => [kw, { terms: ex.terms, off: [...(ex.off || [])], engine: ex.engine }])),
           }));
         } catch (e) {
           // Private mode / quota. Non-fatal: the panel still works in-memory.
@@ -1780,9 +1786,67 @@
           const age = Number(s.jobage);
           if (Number.isInteger(age) && age >= 1 && age <= 30) smartState.jobage = age;
           if (typeof s.scope === 'string' && s.scope in SCOPE_LANGS) smartState.scope = s.scope;
+          if (Array.isArray(s.keywords)) {
+            smartState.keywords = s.keywords.filter(k => typeof k === 'string' && k.trim());
+            const ex = s.expansions || {};
+            for (const kw of smartState.keywords) {
+              const e = ex[kw];
+              // Missing or outdated entries are re-expanded after startup.
+              if (e && Array.isArray(e.terms)) {
+                smartState.expansions[kw] = { expanding: false, terms: e.terms, off: new Set(e.off || []), engine: e.engine || 0 };
+              }
+            }
+          }
         } catch (e) {
           console.warn('smart search: could not restore state', e);
         }
+      };
+
+      // ---------------------------------------------------------------------
+      // Keyword cache.
+      //
+      // Expansions are cached per keyword (case-insensitive) for 14 days, so
+      // adding a keyword again - in this session or after a reload - shows its
+      // expansions at once without asking the server. Entries from an older
+      // EXPAND_ENGINE are ignored. Recently added keywords are offered as input
+      // suggestions only; they are never added to the list on their own.
+      // ---------------------------------------------------------------------
+      const EXPAND_CACHE = 'jobradar.smart.expandcache.v1';
+      const EXPAND_CACHE_TTL = 14 * 24 * 3600 * 1000;
+      const EXPAND_CACHE_MAX = 200;
+      const RECENT_STORE = 'jobradar.smart.recent.v1';
+      const RECENT_MAX = 20;
+
+      const readJson = (key, fallback) => {
+        try { const v = JSON.parse(localStorage.getItem(key)); return v == null ? fallback : v; } catch (e) { return fallback; }
+      };
+      const writeJson = (key, value) => {
+        try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { console.warn('smart search: could not save ' + key, e); }
+      };
+
+      const expandCacheGet = (kw) => {
+        const hit = readJson(EXPAND_CACHE, {})[kw.toLowerCase()];
+        if (!hit || hit.engine !== EXPAND_ENGINE || Date.now() - hit.at > EXPAND_CACHE_TTL) return null;
+        return hit.terms;
+      };
+
+      const expandCachePut = (kw, terms, engine) => {
+        const cache = readJson(EXPAND_CACHE, {});
+        cache[kw.toLowerCase()] = { terms, engine, at: Date.now() };
+        const keys = Object.keys(cache);
+        if (keys.length > EXPAND_CACHE_MAX) {
+          keys.sort((a, b) => cache[a].at - cache[b].at)
+            .slice(0, keys.length - EXPAND_CACHE_MAX)
+            .forEach(k => delete cache[k]);
+        }
+        writeJson(EXPAND_CACHE, cache);
+      };
+
+      const recentKeywords = () => readJson(RECENT_STORE, []).filter(k => typeof k === 'string');
+
+      const rememberKeyword = (kw) => {
+        const rest = recentKeywords().filter(k => k.toLowerCase() !== kw.toLowerCase());
+        writeJson(RECENT_STORE, [kw, ...rest].slice(0, RECENT_MAX));
       };
 
 
@@ -1979,7 +2043,8 @@
           </div>
 
           <div class="scrape-form">
-            <input type="text" id="smart-input" placeholder="e.g. network architect" autocomplete="off">
+            <input type="text" id="smart-input" placeholder="e.g. network architect" autocomplete="off" list="smart-recent">
+            <datalist id="smart-recent">${safe(recentKeywords().filter(k => !smartState.keywords.includes(k)).map(k => html`<option value="${k}"></option>`).join(''))}</datalist>
             <button class="btn btn-mini" id="smart-add">Add</button>
           </div>
 
@@ -3108,6 +3173,7 @@
                 smartState.expansions = {};
                 smartState.cvHidden = [];
                 smartState.cv = null;
+                smartSave(); // a new CV starts with an empty keyword list
                 if (smartState.open) smartLoadCv();
                 // Remove success message after a bit
               setTimeout(() => {
@@ -3339,6 +3405,14 @@
           // Deselections survive a re-expansion (LLM toggle, engine upgrade) for
           // every term the new expansion still contains.
           const prevOff = (smartState.expansions[kw] && smartState.expansions[kw].off) || new Set();
+          const cached = expandCacheGet(kw);
+          if (cached) {
+            const off = new Set([...prevOff].filter(t => cached.some(x => x.term === t)));
+            smartState.expansions[kw] = { expanding: false, terms: cached, off, engine: EXPAND_ENGINE, cached: true };
+            smartState.error = null;
+            rerenderSmart();
+            return;
+          }
           smartState.expansions[kw] = { expanding: true, terms: null, off: prevOff, engine: 0 };
           rerenderSmart();
           try {
@@ -3352,6 +3426,7 @@
             const terms = data.terms || [];
             const off = new Set([...prevOff].filter(t => terms.some(x => x.term === t)));
             smartState.expansions[kw] = { expanding: false, terms, off, engine: data.engine || 1 };
+            if ((data.engine || 1) === EXPAND_ENGINE && terms.length) expandCachePut(kw, terms, EXPAND_ENGINE);
             smartState.error = null;
           } catch (e) {
             smartState.expansions[kw] = { expanding: false, terms: [{ term: kw, reason: 'expansion failed', source: 'original' }], off: new Set(), engine: 0 };
@@ -3386,6 +3461,7 @@
           }
           smartState.error = null;
           smartState.keywords.push(kw);
+          rememberKeyword(kw);
           // smartExpand re-renders the panel, which replaces the input element,
           // so focus has to be restored explicitly or every add costs a click.
           smartState.refocus = true;
