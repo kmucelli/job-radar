@@ -71,7 +71,7 @@ function unescapePdf(s: string): string {
  * assign different characters to the same glyph id; for a CV (one family,
  * regular + bold) the orderings agree, and first-wins keeps it stable.
  */
-function parseCMaps(streams: string[]): Map<number, string> {
+export function parseCMaps(streams: string[]): Map<number, string> {
   const cmap = new Map<number, string>();
   const hexToStr = (h: string) => {
     let s = "";
@@ -94,23 +94,33 @@ function parseCMaps(streams: string[]): Map<number, string> {
     }
 
     // <lo> <hi> <dstStart>   and   <lo> <hi> [<d1> <d2> ...]
+    //
+    // One alternation, matched left to right, so an array is consumed whole.
+    // Two separate scans let the <lo> <hi> <dst> pattern match three
+    // consecutive values INSIDE an array ("[<0020> <004B> <0072> ...]" read
+    // as the range 0x20-0x4B starting at "r"), and since it ran first and
+    // first-wins, Word CVs came out as "Consulnng" and "visco".
     for (const block of content.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
-      const body = block[1];
-      for (const p of body.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
+      const entry = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f]+)>|\[([^\]]*)\])/g;
+      for (const p of block[1].matchAll(entry)) {
         const lo = parseInt(p[1], 16);
         const hi = parseInt(p[2], 16);
-        const dst = parseInt(p[3], 16);
-        if (hi - lo > 0xffff) continue;
-        for (let i = 0; lo + i <= hi; i++) {
-          if (!cmap.has(lo + i)) cmap.set(lo + i, String.fromCharCode(dst + i));
+        if (hi < lo || hi - lo > 0xffff) continue;
+        if (p[3] !== undefined) {
+          // The last UTF-16 unit increments across the range (ligatures such
+          // as "fi" keep their prefix).
+          const dst = hexToStr(p[3]);
+          const head = dst.slice(0, -1);
+          const last = dst.charCodeAt(dst.length - 1);
+          for (let i = 0; lo + i <= hi; i++) {
+            if (!cmap.has(lo + i)) cmap.set(lo + i, head + String.fromCharCode(last + i));
+          }
+        } else {
+          const items = Array.from(p[4].matchAll(/<([0-9A-Fa-f]+)>/g)).map((x) => hexToStr(x[1]));
+          items.forEach((v, i) => {
+            if (lo + i <= hi && !cmap.has(lo + i)) cmap.set(lo + i, v);
+          });
         }
-      }
-      for (const p of body.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*\[([\s\S]*?)\]/g)) {
-        const lo = parseInt(p[1], 16);
-        const items = Array.from(p[3].matchAll(/<([0-9A-Fa-f]+)>/g)).map((x) => hexToStr(x[1]));
-        items.forEach((v, i) => {
-          if (!cmap.has(lo + i)) cmap.set(lo + i, v);
-        });
       }
     }
   }

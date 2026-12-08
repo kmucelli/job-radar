@@ -6,7 +6,7 @@
  *   bun test dashboard/cv-keywords.test.ts
  */
 import { expect, test } from "bun:test";
-import { keywordsFromText } from "./cv-keywords.ts";
+import { keywordsFromText, parseCMaps } from "./cv-keywords.ts";
 
 test("derives titles across broken PDF lines without borrowing a previous CV's profession", () => {
   // Given a geospatial CV with word boundaries split by PDF text runs.
@@ -31,4 +31,24 @@ test("changing the CV changes the titles without a keyword cache", () => {
   expect(first).toContain("land surveyor");
   expect(second).toContain("network engineer");
   expect(second).not.toContain("surveyor");
+});
+
+test("bfrange arrays are read whole, not as ranges of their own values", () => {
+  // Given a Word-style ToUnicode CMap (excerpt of the real CV's Calibri map).
+  const cmap = parseCMaps([
+    "3 beginbfrange\n" +
+      "<0000> <0003> [<0020> <004B> <0072> <0061>]\n" +
+      "<0019> <001A> <002E>\n" +
+      "<001B> <001D> [<002D> <00740069> <0063>]\n" +
+      "endbfrange",
+  ]);
+  // Then array entries map one to one, ligatures stay two letters, and a
+  // plain range still counts up from its start.
+  expect([0, 1, 2, 3].map((c) => cmap.get(c)).join("")).toBe(" Kra");
+  expect(cmap.get(0x19)).toBe(".");
+  expect(cmap.get(0x1a)).toBe("/");
+  expect(cmap.get(0x1c)).toBe("ti");
+  expect(cmap.get(0x1d)).toBe("c");
+  // And values inside an array never become codes of their own.
+  expect(cmap.has(0x20)).toBe(false);
 });

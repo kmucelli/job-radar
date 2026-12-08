@@ -18,6 +18,7 @@ import {
   assessJob,
   assessStoredJob,
   applyQueryOverrides,
+  addSearchedTitles,
   loadConfig,
   buildCvAlignment,
 } from "./scrape-daily.ts";
@@ -386,5 +387,48 @@ describe("query pruning", () => {
     const skipped = applyQueryOverrides(c, ["network automation engineer", "devops engineer", "site reliability engineer"], []);
     expect(c.portals.p.queries).toEqual(["network automation engineer"]);
     expect(skipped).toEqual(["devops engineer", "site reliability engineer"]);
+  });
+});
+
+describe("ad-hoc search terms count as on-topic titles", () => {
+  // The relevance contract main() builds when a CV is on file: only the CV's
+  // titles are on-topic. Smart Search results used to be judged by it alone.
+  const cvContract = () => {
+    const c = structuredClone(loadConfig());
+    Object.assign(c.scoring, {
+      positive: { "network engineer": 40 },
+      negative: {},
+      onDomainTitle: ["network engineer"],
+      weakOnDomainTitle: [],
+      offDomainTitle: [],
+      hardOffDomainTitle: [],
+      supportingTerms: [],
+      contextRequired: {},
+      cvAlignment: undefined,
+      highFitThreshold: 55,
+      mediumFitThreshold: 20,
+      neutralTitleMinDomainScore: 20,
+    });
+    return c;
+  };
+  const posting = { title: "Senior Test Automation Engineer", description: "Automate tests for our telecom products in Python." };
+
+  test("without the searched terms the posting is rejected (the bug)", () => {
+    expect(assessJob(posting, cvContract(), null).reject).toBe("no-evidence");
+  });
+
+  test("with the searched terms the posting is kept as an on-topic title", () => {
+    const c = cvContract();
+    addSearchedTitles(c, ["Test Automation Engineer", "validation engineer"]);
+    const a = assessJob(posting, c, null);
+    expect(a.verdict).toBe("on");
+    expect(a.reject).toBeNull();
+  });
+
+  test("CV titles stay on-topic and keep their weight", () => {
+    const c = cvContract();
+    addSearchedTitles(c, ["test engineer"]);
+    expect(c.scoring.onDomainTitle).toContain("network engineer");
+    expect(c.scoring.positive["network engineer"]).toBe(40);
   });
 });

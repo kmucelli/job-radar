@@ -1192,6 +1192,14 @@ function mergeSources(card: Job, dupe: Job) {
   });
 }
 
+/** Make the user's ad-hoc search terms on-topic titles worth a CV title's weight. */
+function addSearchedTitles(cfg: Cfg, queries: string[]) {
+  const s = cfg.scoring;
+  const terms = [...new Set(queries.map((q) => q.toLowerCase().trim()).filter(Boolean))];
+  s.onDomainTitle = [...new Set([...(s.onDomainTitle ?? []), ...terms])];
+  s.positive = { ...Object.fromEntries(terms.map((t) => [t, 40])), ...(s.positive ?? {}) };
+}
+
 /** The payload's summary fields, shared by a scrape and --rescore. */
 function payloadCounts(all: Job[]) {
   return {
@@ -1367,6 +1375,13 @@ async function main() {
     process.exitCode = 1;
     return;
   }
+
+  // Ad-hoc override: a comma-separated list replaces the configured queries.
+  const rawQueries = argVal("--queries");
+  const queryOverride = rawQueries
+    ? rawQueries.split(",").map((s) => s.trim()).filter(Boolean)
+    : null;
+
   if (cvTerms.length) {
     // The shipped config's network-specific weights and veto lists belong to
     // another person's CV. Build the relevance contract from this CV instead.
@@ -1392,13 +1407,11 @@ async function main() {
         .map(([, lang, level]) => [lang.toLowerCase(), level.toLowerCase() === "advanced" || level.toLowerCase() === "proficient" ? "C1" : level.toLowerCase() === "elementary" ? "A1" : level.toUpperCase()]),
     );
   }
+  // The terms the user searched for are on-topic titles by definition. Without
+  // this, a Smart Search for "test engineer" only kept postings whose title
+  // matched a CV title, and rejected everything else for lack of domain evidence.
+  if (queryOverride) addSearchedTitles(cfg, queryOverride);
   const jobage = argVal("--jobage") ?? String(cfg.jobageDays);
-
-  // Ad-hoc override: a comma-separated list replaces the configured queries.
-  const rawQueries = argVal("--queries");
-  const queryOverride = rawQueries
-    ? rawQueries.split(",").map((s) => s.trim()).filter(Boolean)
-    : null;
 
   // CV-derived keywords are appended to every run unless --no-cv-keywords.
   // Failure here must never abort a scrape: a missing or unparsable CV simply
@@ -1978,6 +1991,8 @@ async function main() {
     // the UI which tab to lead with and open after a run.
     ...payloadCounts(all),
     lastScope: SCOPE,
+    // The ad-hoc search terms, so --rescore judges these jobs by the same titles.
+    adhocQueries: queryOverride ?? undefined,
     cv: readCvMeta(),
     health,
     jobs: all,
@@ -2058,9 +2073,10 @@ async function rescore() {
     cfg.scoring.highFitThreshold = 55;
     cfg.scoring.neutralTitleMinDomainScore = 20;
   }
-  const cvAlign = await loadCvAlignment(cfg);
   const path = join(DATA, "jobs.json");
   const payload = JSON.parse(readFileSync(path, "utf8"));
+  if (Array.isArray(payload.adhocQueries) && payload.adhocQueries.length) addSearchedTitles(cfg, payload.adhocQueries);
+  const cvAlign = await loadCvAlignment(cfg);
   const before: Job[] = payload.jobs ?? [];
 
   const kept: Job[] = [];
@@ -2131,6 +2147,7 @@ export {
   assessJob,
   assessStoredJob,
   applyQueryOverrides,
+  addSearchedTitles,
   loadConfig,
   buildCvAlignment,
 };
