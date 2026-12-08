@@ -516,7 +516,7 @@ async function readDescriptions(
   list: Job[],
   cfg: Cfg,
   network: boolean,
-  report?: (label: string) => void,
+  report?: (label: string, done?: number, total?: number) => void,
 ): Promise<LanguageStats> {
   const stats: LanguageStats = { cached: 0, fetched: 0, failed: 0, titleOnly: 0, byLang: {} };
   if (!languageRules(cfg)) return stats;
@@ -541,6 +541,7 @@ async function readDescriptions(
   }
 
   let done = 0;
+  if (remote.length) report?.(`Reading adverts for language requirements (0/${remote.length})`, 0, remote.length);
   const work = async (j: Job) => {
     try {
       const desc = isLinkedin(j) ? await fetchLinkedinAdvert(j) : await fetchArbeitsagenturAdvert(j);
@@ -556,7 +557,7 @@ async function readDescriptions(
       if (stats.failed <= 3) console.log(`[lang] could not read ${j.url}: ${e}`);
     }
     done++;
-    report?.(`Reading adverts for language requirements (${done}/${remote.length})`);
+    report?.(`Reading adverts for language requirements (${done}/${remote.length})`, done, remote.length);
   };
   const gap = fd.linkedinGapMs ?? 700;
   await Promise.all([
@@ -1483,11 +1484,15 @@ async function main() {
   const totalSteps = cliSteps + apiSteps + 1; // +1 = dedup & write
   let doneSteps = 0;
 
-  const progress = (label: string, advance = true) => {
+  // `phase` reports a step that has its own counter (reading adverts can take
+  // longer than all searches together): the bar shows that phase's progress
+  // instead of sitting at 100% while it runs.
+  const progress = (label: string, advance = true, phase?: { done: number; total: number }) => {
     if (advance) doneSteps = Math.min(doneSteps + 1, totalSteps);
-    const percent = totalSteps > 0 ? Math.round((doneSteps / totalSteps) * 100) : 0;
+    const [d, t] = phase && phase.total > 0 ? [phase.done, phase.total] : [doneSteps, totalSteps];
+    const percent = t > 0 ? Math.round((d / t) * 100) : 0;
     console.log(
-      `@@PROGRESS ${JSON.stringify({ done: doneSteps, total: totalSteps, percent, label })}`,
+      `@@PROGRESS ${JSON.stringify({ done: d, total: t, percent, label })}`,
     );
   };
 
@@ -1978,7 +1983,8 @@ async function main() {
   // Carried-over jobs from payloads older than tagging are covered as well.
   // ---------------------------------------------------------------------------
   progress("Reading adverts for language requirements…", false);
-  const langStats = await readDescriptions(all, cfg, true, (label) => progress(label, false));
+  const langStats = await readDescriptions(all, cfg, true, (label, d, t) =>
+    progress(label, false, d !== undefined && t ? { done: d, total: t } : undefined));
   const langDrop = dropUnusableLanguages(all, cfg);
   all = langDrop.kept;
   rejectedLanguage += langDrop.dropped;
