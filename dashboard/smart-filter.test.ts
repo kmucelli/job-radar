@@ -109,4 +109,57 @@ describe("with keyword-map.json", () => {
   test("explain is empty for a plain word", () => {
     expect(SmartFilter.compile("kubernetes", JOBS).explain).toEqual([]);
   });
+
+  test("skill words in role families still search technologies and matched skills", () => {
+    const skillJobs = [
+      job("Senior Network Engineer (Fortigate)", { matched: ["routing", "switching", "firewall", "sd-wan"] }),
+      job("Platform Operations", { technologies: ["Cloud", "Security"], contractTypes: ["B2B"], remote: true }),
+    ];
+    const find = (q: string) => skillJobs.filter(SmartFilter.compile(q, skillJobs).test).map((j) => j.title);
+    expect(find("routing")).toEqual(["Senior Network Engineer (Fortigate)"]);
+    expect(find("switching")).toEqual(["Senior Network Engineer (Fortigate)"]);
+    expect(find("firewall")).toEqual(["Senior Network Engineer (Fortigate)"]);
+    expect(find("sd-wan")).toEqual(["Senior Network Engineer (Fortigate)"]);
+    expect(find("sdwan")).toEqual(["Senior Network Engineer (Fortigate)"]);
+    expect(find("cloud")).toEqual(["Platform Operations"]);
+    expect(find("security")).toEqual(["Platform Operations"]);
+    expect(find("b2b")).toEqual(["Platform Operations"]);
+    expect(find("remote")).toEqual(["Platform Operations"]);
+  });
+
+  test("multi-word and single-word spelling variants match in both directions", () => {
+    const dcJobs = [
+      job("Data Center Engineer"),
+      job("Datacenter Infrastructure Specialist"),
+      job("Pre-Sales Architect"),
+      job("Presales Consultant"),
+    ];
+    const find = (q: string) => dcJobs.filter(SmartFilter.compile(q, dcJobs).test).map((j) => j.title);
+    expect(find("datacenter")).toEqual(["Data Center Engineer", "Datacenter Infrastructure Specialist"]);
+    expect(find("data center")).toEqual(["Data Center Engineer", "Datacenter Infrastructure Specialist"]);
+    expect(find("presales")).toEqual(["Pre-Sales Architect", "Presales Consultant"]);
+    expect(find("pre-sales")).toEqual(["Pre-Sales Architect", "Presales Consultant"]);
+  });
+
+  test("English and local city names match each other", () => {
+    const cityJobs = [
+      job("Network Engineer", { location: "Warszawa" }),
+      job("Cloud Engineer", { location: "Warsaw, Poland" }),
+      job("Systems Engineer", { location: "Kraków" }),
+      job("DevOps Engineer", { location: "Cracow" }),
+      job("Security Engineer", { location: "München" }),
+    ];
+    const find = (q: string) => cityJobs.filter(SmartFilter.compile(q, cityJobs).test).map((j) => j.title);
+    expect(find("warsaw")).toEqual(["Network Engineer", "Cloud Engineer"]);
+    expect(find("warszawa")).toEqual(["Network Engineer", "Cloud Engineer"]);
+    expect(find("krakow")).toEqual(["Systems Engineer", "DevOps Engineer"]);
+    expect(find("cracow")).toEqual(["Systems Engineer", "DevOps Engineer"]);
+    expect(find("munich")).toEqual(["Security Engineer"]);
+  });
+
+  test("typos inside a known job title still expand its role family", () => {
+    const m = SmartFilter.compile("netwrok engineer", JOBS);
+    expect(m.explain.join(" ")).toContain("also matches");
+    expect(JOBS.filter(m.test).map((j) => j.title)).toContain("IT Network Administrator (m/w/d)");
+  });
 });

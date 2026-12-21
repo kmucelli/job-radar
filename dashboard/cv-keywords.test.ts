@@ -6,7 +6,7 @@
  *   bun test dashboard/cv-keywords.test.ts
  */
 import { expect, test } from "bun:test";
-import { keywordsFromText, parseCMaps } from "./cv-keywords.ts";
+import { combineSearchTerms, keywordsFromText, parseCMaps } from "./cv-keywords.ts";
 
 test("derives titles across broken PDF lines without borrowing a previous CV's profession", () => {
   // Given a geospatial CV with word boundaries split by PDF text runs.
@@ -31,6 +31,27 @@ test("changing the CV changes the titles without a keyword cache", () => {
   expect(first).toContain("land surveyor");
   expect(second).toContain("network engineer");
   expect(second).not.toContain("surveyor");
+});
+
+test("searches CV-proven networking skills as well as roles without inventing web development", () => {
+  const cv = "Senior Network Engineer. Cisco ACI, VXLAN EVPN, BGP, Python, IXIA. Cisco UCS Manager. " +
+    "WORK EXPERIENCE: Network Automation Engineer at a data center.";
+  const terms = keywordsFromText(cv).map((k) => k.term);
+  expect(terms).toContain("network engineer");
+  expect(terms).toContain("aci");
+  expect(terms).toContain("evpn");
+  expect(terms).not.toContain("ucs manager");
+  expect(terms).not.toContain("c++");
+  expect(terms).not.toContain("css");
+});
+
+test("typed search terms and CV skills run together without losing either", () => {
+  const cv = keywordsFromText("Network Engineer. Cisco ACI, VXLAN EVPN, BGP.");
+  const terms = combineSearchTerms(["C++ Software Engineer", "Network Engineer"], cv);
+  expect(terms[0]).toBe("c++ software engineer");
+  expect(terms.filter((term) => term === "network engineer")).toHaveLength(1);
+  expect(terms).toContain("aci");
+  expect(terms).not.toContain("css");
 });
 
 test("bfrange arrays are read whole, not as ranges of their own values", () => {

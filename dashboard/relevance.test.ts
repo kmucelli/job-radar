@@ -21,6 +21,7 @@ import {
   addSearchedTitles,
   loadConfig,
   buildCvAlignment,
+  configureCvSearch,
 } from "./scrape-daily.ts";
 
 const cfg = loadConfig();
@@ -430,5 +431,82 @@ describe("ad-hoc search terms count as on-topic titles", () => {
     addSearchedTitles(c, ["test engineer"]);
     expect(c.scoring.onDomainTitle).toContain("network engineer");
     expect(c.scoring.positive["network engineer"]).toBe(40);
+  });
+});
+
+test("CV terms and typed search titles both contribute without vetoing user searches", () => {
+  const c = structuredClone(loadConfig());
+  const text = "Senior Network Engineer. Cisco ACI, BGP, VXLAN EVPN, Python, test automation.";
+  const terms = ["network engineer", "aci", "evpn", "test automation"];
+  configureCvSearch(c, text, terms);
+  addSearchedTitles(c, ["test engineer", "C++ software engineer"]);
+  const cv = buildCvAlignment(text, c, ["network engineer"], ["network engineer"]);
+  expect(c.scoring.positive.aci).toBeGreaterThan(0);
+  expect(c.scoring.positive.evpn).toBeGreaterThan(0);
+  expect(c.scoring.positive["c++ software engineer"]).toBe(40);
+  expect(assessJob({ title: "Test Engineer HiL & Software Integration | C/C++" }, c, cv).reject).toBeNull();
+  expect(assessJob({ title: "Senior C++ Software Engineer" }, c, cv).reject).toBeNull();
+  expect(assessJob({ title: "Data Center Network Engineer (Cisco ACI)" }, c, cv).reject).toBeNull();
+});
+
+describe("generic role titles need domain evidence", () => {
+  // The reported bug: Smart Search expanded the user's keywords into generic
+  // titles ("solution architect", "solutions engineer", "konsultant
+  // techniczny"), each weighted like a networking title, so "Data Solution
+  // Architect" and "AI Solutions Engineer" were published as high fit.
+  const cvText = "Senior Technical Consulting Engineer at Cisco. Network Engineer. CCIE Data Center. Cisco ACI, Nexus, VXLAN EVPN, BGP, data center networks, IXIA, Spirent.";
+  const contract = (typed: string[]) => {
+    const c = structuredClone(loadConfig());
+    configureCvSearch(c, cvText, ["technical consulting engineer", "network engineer", "aci", "evpn", "ixia"]);
+    addSearchedTitles(
+      c,
+      ["solution engineer", "solutions engineer", "solution architect", "konsultant techniczny", "network architect", "technical consulting engineer", "network engineer"],
+      typed,
+    );
+    return c;
+  };
+
+  test("an expansion with no domain evidence is rejected", () => {
+    const c = contract(["solution engineer"]);
+    for (const title of ["Data Solution Architect (f/m/x)", "AI Solutions Engineer", "Konsultant techniczny ERP", "IT Senior Solution Architect – Hybrid Cloud & Infrastructure"]) {
+      expect(assessJob({ title, description: "Azure, Databricks, Power BI, stakeholder workshops." }, c, null).reject).toBe("no-evidence");
+    }
+  });
+
+  test("the same expansion is kept when the advert is about networking", () => {
+    const c = contract(["solution engineer"]);
+    const a = assessJob(
+      { title: "Solution Architect", description: "Design Cisco ACI and VXLAN EVPN data center fabrics, BGP routing." },
+      c,
+      null,
+    );
+    expect(a.verdict).toBe("weak");
+    expect(a.reject).toBeNull();
+  });
+
+  test("a generic CV role title needs evidence, a specific or domain one does not", () => {
+    const c = contract([]);
+    expect(assessJob({ title: "Consulting Engineer – SAP", description: "SAP S/4HANA finance." }, c, null).reject).toBe("no-evidence");
+    expect(assessJob({ title: "Consulting Engineer", description: "Cisco ACI and Nexus data center networks." }, c, null).reject).toBeNull();
+    // LinkedIn returns titles only: the CV's own specific title must not need a description.
+    expect(assessJob({ title: "Technical Consulting Engineer" }, c, null).verdict).toBe("on");
+    expect(assessJob({ title: "Senior Network Architect" }, c, null).verdict).toBe("on");
+    expect(assessJob({ title: "Netzwerkadministrator (m/w/d)" }, c, null).verdict).toBe("on");
+  });
+
+  test("a data-center site trade is not a data-center networking job", () => {
+    const c = contract([]);
+    for (const title of ["Servicetechniker Mechanik - Rechenzentrum / Montage (m/w/d)", "Projekteinkäufer Rechenzentrum (m/w/d)", "Elektryk – Data Center"]) {
+      expect(assessJob({ title }, c, null).reject).toBe("off-domain");
+    }
+    expect(assessJob({ title: "Data Center Network Engineer" }, c, null).reject).toBeNull();
+  });
+
+  test("a typed keyword stays on-topic and outweighs an expansion", () => {
+    const c = contract(["solution engineer"]);
+    expect(assessJob({ title: "Solution Engineer" }, c, null).verdict).toBe("on");
+    expect(c.scoring.positive["solution engineer"]).toBe(40);
+    expect(c.scoring.positive["solution architect"]).toBe(20);
+    expect(c.scoring.supportingTerms).toContain("solution architect");
   });
 });

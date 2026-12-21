@@ -52,6 +52,28 @@
   const words = (s) => fold(s).split(/[^a-z0-9+#]+/).filter(Boolean);
   const key = (seq) => seq.join(' ');
 
+  // Common English <-> local city names across the European boards we scrape,
+  // so typing "warsaw" also finds "Warszawa" and "munich" finds "München".
+  const CITY_GROUPS = [
+    ['warsaw', 'warszawa'],
+    ['krakow', 'cracow'],
+    ['munich', 'munchen', 'muenchen'],
+    ['cologne', 'koln', 'koeln'],
+    ['nuremberg', 'nurnberg', 'nuernberg'],
+    ['vienna', 'wien'],
+    ['prague', 'praha'],
+    ['brussels', 'brussel', 'bruxelles'],
+    ['hague', 'haag'],
+    ['hanover', 'hannover'],
+    ['florence', 'firenze'],
+    ['milan', 'milano'],
+    ['rome', 'roma'],
+  ];
+  const cityAliases = new Map();
+  for (const grp of CITY_GROUPS) {
+    for (const c of grp) cityAliases.set(c, grp.filter((x) => x !== c));
+  }
+
   let vocab = null;
 
   /** Load keyword-map.json. Without it the box still does accents, word order,
@@ -63,27 +85,42 @@
     // word -> phrases it can stand for, both directions for one-word pairs
     // (sr <-> senior, admin <-> administrator, k8s <-> kubernetes). `long` is the
     // one-way short -> long subset, used to recognise titles and to explain.
+    // `phraseExpand` holds multi-word abbreviation keys like "sd-wan" -> ["sd", "wan"].
     const expand = new Map();
     const long = new Map();
+    const phraseExpand = new Map();
     const add = (word, seq) => {
       if (!word || !seq.length || key([word]) === key(seq)) return;
       const list = expand.get(word) || [];
       if (!list.some((p) => key(p) === key(seq))) list.push(seq);
       expand.set(word, list);
     };
+    const addPhrase = (fromSeq, toSeq) => {
+      const k = key(fromSeq);
+      if (!k || !toSeq.length || k === key(toSeq)) return;
+      const list = phraseExpand.get(k) || [];
+      if (!list.some((p) => key(p) === key(toSeq))) list.push(toSeq);
+      phraseExpand.set(k, list);
+    };
     for (const [abbr, full] of Object.entries(map.abbreviations || {})) {
       const a = words(abbr);
       const f = words(full);
-      if (a.length !== 1 || !f.length) continue;
-      add(a[0], f);
-      if (!long.has(a[0])) long.set(a[0], f);
-      if (f.length === 1) add(f[0], a);
+      if (!a.length || !f.length) continue;
+      if (a.length === 1) {
+        add(a[0], f);
+        if (!long.has(a[0])) long.set(a[0], f);
+        if (f.length === 1) add(f[0], a);
+      } else {
+        addPhrase(a, f);
+      }
     }
     for (const [full, abbr] of Object.entries(map.contractions || {})) {
       const a = words(abbr);
       const f = words(full);
       if (a.length === 1 && f.length) add(a[0], f);
       if (f.length === 1 && a.length) add(f[0], a);
+      if (a.length > 1 && f.length) addPhrase(a, f);
+      if (f.length > 1 && a.length) addPhrase(f, a);
     }
 
     // Spelling classes ("data center", "data centre", "datacenter", ...), plus
@@ -111,15 +148,27 @@
         .filter((p) => p.length),
     }));
 
-    // Words that describe a job title (network, engineer, senior, ...). They are
-    // matched against the job TITLE only: matched-skill lists mention
-    // "networking" on half the jobs, so "network engineer" would otherwise find
-    // a DevOps posting.
-    const titleWords = new Set();
-    for (const fam of families) for (const m of fam.members) m.forEach((w) => titleWords.add(w));
-    for (const s of [...(map.roleNouns || []), ...(map.modifiers || [])]) words(s).forEach((w) => titleWords.add(w));
+    // Words that describe a job title role/seniority (engineer, architect,
+    // senior, ...) plus broad domain words ("network", "networking") that appear
+    // in matched-skill lists on almost every job. Specific skill/topic words
+    // ("firewall", "routing", "cloud", "security", "sd-wan", ...) are NOT put
+    // here so searching for them finds jobs that list them in technologies or
+    // matched skills, not only in the title.
+    const roleWords = new Set();
+    for (const s of map.roleNouns || []) words(s).forEach((w) => roleWords.add(w));
+    const longRoleWords = [...roleWords].filter((w) => w.length >= 6);
+    const titleWords = new Set(['network', 'networking']);
+    for (const w of roleWords) titleWords.add(w);
+    for (const s of map.modifiers || []) words(s).forEach((w) => titleWords.add(w));
+    for (const fam of families) {
+      for (const m of fam.members) {
+        for (const w of m) {
+          if (longRoleWords.some((r) => w.endsWith(r))) titleWords.add(w);
+        }
+      }
+    }
 
-    vocab = { expand, long, spellings, swaps, families, titleWords, titleList: [...titleWords] };
+    vocab = { expand, long, phraseExpand, spellings, swaps, families, titleWords, titleList: [...titleWords] };
   }
 
   function spellingVariants(seq) {
@@ -144,6 +193,12 @@
       const all = basic.concat(
         words((job.technologies || []).join(' ')),
         words((job.matched || []).join(' ')),
+        words((job.workModes || []).join(' ')),
+        words((job.contractTypes || []).join(' ')),
+        words(job.portal || ''),
+        words((job.sources || []).map((s) => (typeof s === 'string' ? s : s && s.portal) || '').join(' ')),
+        words(job.country || ''),
+        job.remote ? ['remote'] : [],
       );
       ix = { title, named, basic, all };
       indexCache.set(job, ix);
@@ -224,9 +279,10 @@
 
   const isTitleWord = (w) => !!vocab &&
     (vocab.titleWords.has(w) || (w.length > 4 && w.endsWith('s') && vocab.titleWords.has(w.slice(0, -1))));
-  /** A title word, or the start of one while it is being typed ("autom"), so the
-   *  result set does not jump when the word is completed. */
-  const isTitleish = (w) => isTitleWord(w) || (!!vocab && vocab.titleList.some((t) => t.startsWith(w)));
+  /** A title word, or the start of one while it is being typed ("engin"), so the
+   *  result set does not jump when the word is completed. Require 3+ chars so
+   *  short acronyms ("it", "ip", "qa", "dc", "ai") stay full-field searches. */
+  const isTitleish = (w) => isTitleWord(w) || (w.length >= 3 && !!vocab && vocab.titleList.some((t) => t.startsWith(w)));
 
   /**
    * One typed word: the word itself plus everything it can stand for. Words of
@@ -238,8 +294,10 @@
   function wordClause(word, dict, explain, titleOnly) {
     const alts = [{ seq: [word], loose: true }];
     if (word.length > 4 && word.endsWith('s')) alts.push({ seq: [word.slice(0, -1)], loose: true });
+    for (const c of cityAliases.get(word) || []) alts.push({ seq: [c], loose: true });
     const spelled = vocab ? vocab.long.get(word) : null;
     if (vocab) {
+      for (const v of spellingVariants([word])) alts.push({ seq: v, loose: false });
       for (const p of vocab.expand.get(word) || []) {
         alts.push({ seq: p, loose: false });
         for (const v of spellingVariants(p)) alts.push({ seq: v, loose: false });
@@ -259,17 +317,26 @@
 
   /**
    * Find the longest known job title in the typed words, after spelling out
-   * abbreviations and plurals ("sr network eng" -> "network engineer").
+   * abbreviations, plurals and typos ("sr netwrok eng" -> "network engineer").
    * Returns the typed-word indexes it covers and the families it belongs to.
    */
-  function findTitle(typed) {
+  function findTitle(typed, dict) {
     if (!vocab) return null;
     const flat = [];
     const origin = [];
     typed.forEach((w, i) => {
       const singular = w.length > 4 && w.endsWith('s') ? w.slice(0, -1) : null;
       const exp = vocab.long.get(w) || (singular && vocab.long.get(singular));
-      const seq = exp || [singular && vocab.families.some((f) => f.members.some((m) => m.includes(singular))) ? singular : w];
+      let seq = exp;
+      if (!seq) {
+        const known = (x) => vocab.families.some((f) => f.members.some((m) => m.includes(x)));
+        if (singular && known(singular)) seq = [singular];
+        else if (known(w)) seq = [w];
+        else {
+          const fix = typoFixes(w, dict).find((f) => known(f));
+          seq = [fix || w];
+        }
+      }
       seq.forEach((x) => { flat.push(x); origin.push(i); });
     });
     let best = null;
@@ -324,7 +391,8 @@
       typed.push(...words(raw));
     }
 
-    const title = findTitle(typed);
+    const title = findTitle(typed, dict);
+    const covered = new Set(title ? title.covered : []);
     if (title) {
       const spanClauses = [];
       typed.forEach((w, i) => { if (title.covered.has(i)) spanClauses.push(wordClause(w, dict, explain, true)); });
@@ -343,7 +411,43 @@
           (others.length > 3 ? ' +' + (others.length - 3) + ' more' : '') + ' (use quotes for exact)');
       }
     }
-    typed.forEach((w, i) => { if (!title || !title.covered.has(i)) must.push(wordClause(w, dict, explain, false)); });
+
+    // Recognise multi-word spelling / abbreviation phrases among remaining words
+    // ("data center" <-> "datacenter", "pre-sales" <-> "presales", "sd-wan" <-> "sdwan").
+    if (vocab) {
+      for (let i = 0; i < typed.length; i++) {
+        if (covered.has(i)) continue;
+        let matchedSpan = null;
+        for (let len = Math.min(3, typed.length - i); len >= 2; len--) {
+          let free = true;
+          for (let j = i; j < i + len; j++) if (covered.has(j)) { free = false; break; }
+          if (!free) continue;
+          const seq = typed.slice(i, i + len);
+          const variants = [
+            ...spellingVariants(seq),
+            ...(vocab.phraseExpand.get(key(seq)) || []),
+          ];
+          if (variants.length) {
+            matchedSpan = { len, seq, variants };
+            break;
+          }
+        }
+        if (matchedSpan) {
+          const alts = [{ seq: matchedSpan.seq, loose: true }];
+          const seen = new Set([key(matchedSpan.seq)]);
+          for (const v of matchedSpan.variants) {
+            const vk = key(v);
+            if (seen.has(vk)) continue;
+            seen.add(vk);
+            alts.push({ seq: v, loose: false });
+          }
+          must.push((ix) => alts.some((a) => seqIn(ix.all, a.seq, a.loose)));
+          for (let j = i; j < i + matchedSpan.len; j++) covered.add(j);
+        }
+      }
+    }
+
+    typed.forEach((w, i) => { if (!covered.has(i)) must.push(wordClause(w, dict, explain, false)); });
 
     return {
       active: true,

@@ -24,7 +24,7 @@ import { jobIdentity } from "./job-identity.ts";
 import { languageRequirements, LANGUAGE_FORMS, LANGUAGE_LABELS, type LanguageReq } from "./language-req.ts";
 import { fetchBulldogjob, fetchDevitJobs, fetchEures, fetchJobicy, fetchOlx, fetchWeWorkRemotely } from "./sources.ts";
 import { fetchCareers, loadCompanies, summarizeCareers } from "./careers.ts";
-import { cvKeywords, readCvText } from "./cv-keywords.ts";
+import { cvKeywords, keywordsFromText, mineTitles, readCvText } from "./cv-keywords.ts";
 import { expandQuery } from "./keyword-expand.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -128,6 +128,11 @@ function loadConfig() {
       hardOffDomainTitle?: string[];
       /** Strong networking signal in the title: relevant on its face, and wins over an offDomainTitle hit. */
       onDomainTitle?: string[];
+      /**
+       * The configured onDomainTitle list, kept when configureCvSearch() narrows
+       * onDomainTitle to the CV. Decides whether a role title names the domain.
+       */
+      domainVocabulary?: string[];
       /** Generic infrastructure words: relevant only with domain evidence, and never rescue an offDomainTitle hit. */
       weakOnDomainTitle?: string[];
       /** Domain score a weakOnDomainTitle title needs. Default: mediumFitThreshold. */
@@ -927,6 +932,18 @@ function termMatches(hay: string, term: string): boolean {
 }
 
 /**
+ * termMatches, plus German/Polish compounds for long single-word domain stems:
+ * "netzwerk" names "Netzwerkadministrator", "rechenzentrum" names
+ * "Rechenzentrumsbetrieb". Short stems ("netz", "lan") stay whole-word.
+ */
+function domainTermMatches(hay: string, term: string): boolean {
+  if (termMatches(hay, term)) return true;
+  if (term.includes(" ") || term.length < 8) return false;
+  const esc = term.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\p{L}\\p{N}])${esc}`, "u").test(hay);
+}
+
+/**
  * termMatches plus the term's contextRequired guard: an ambiguous term only
  * counts when one of its context terms appears in the same text. "nexus" is
  * Cisco's switch line AND Sonatype's artifact repository; Java and DevOps
@@ -980,7 +997,7 @@ function titleGate(
   if (hard) return { verdict: "off", term: hard };
   const own = cv?.roleTitles.find((t) => termMatches(title, t));
   if (own) return { verdict: "on", term: own };
-  const strong = strongTerms.find((t) => termMatches(title, t));
+  const strong = strongTerms.find((t) => domainTermMatches(title, t));
   if (strong) return { verdict: "on", term: strong };
   const off = (cv?.offDomainTitle ?? s.offDomainTitle ?? []).find((t) => termMatches(title, t));
   if (off) return { verdict: "off", term: off };
@@ -1193,12 +1210,102 @@ function mergeSources(card: Job, dupe: Job) {
   });
 }
 
-/** Make the user's ad-hoc search terms on-topic titles worth a CV title's weight. */
-function addSearchedTitles(cfg: Cfg, queries: string[]) {
+/** Weight of a role title that names the domain ("network architect"), or that the user typed. */
+const DOMAIN_TITLE_WEIGHT = 40;
+/** Weight of a generic role title ("solution architect"): ranks a relevant job, never makes one relevant. */
+const GENERIC_TITLE_WEIGHT = 20;
+
+/** Does this role title name the domain itself, e.g. "data center engineer", "architekt sieci"? */
+function namesDomain(cfg: Cfg, title: string): boolean {
+  const vocab = cfg.scoring.domainVocabulary ?? cfg.scoring.onDomainTitle ?? [];
+  return vocab.some((t) => domainTermMatches(title, t.toLowerCase()));
+}
+
+/**
+ * Register role titles for scoring. A title that names the domain is on-topic
+ * on its face. A generic one ("solution architect", "solutions engineer",
+ * "konsultant techniczny", "it-berater") is a weak title: it is kept only
+ * when the posting shows domain evidence, and it is a supporting term, so it
+ * cannot be that evidence itself. Weighting generic titles like domain ones
+ * rated every "Data Solution Architect" and "AI Solutions Engineer" high fit.
+ */
+function addRoleTitles(cfg: Cfg, terms: string[], forceOn: (term: string) => boolean = () => false) {
   const s = cfg.scoring;
-  const terms = [...new Set(queries.map((q) => q.toLowerCase().trim()).filter(Boolean))];
-  s.onDomainTitle = [...new Set([...(s.onDomainTitle ?? []), ...terms])];
-  s.positive = { ...Object.fromEntries(terms.map((t) => [t, 40])), ...(s.positive ?? {}) };
+  const on: string[] = [];
+  const generic: string[] = [];
+  for (const raw of terms) {
+    const term = raw.toLowerCase().trim();
+    if (!term) continue;
+    (forceOn(term) || namesDomain(cfg, term) || s.onDomainTitle?.includes(term) ? on : generic).push(term);
+  }
+  s.onDomainTitle = [...new Set([...(s.onDomainTitle ?? []), ...on])];
+  s.weakOnDomainTitle = [...new Set([...(s.weakOnDomainTitle ?? []), ...generic.filter((t) => !on.includes(t))])];
+  s.supportingTerms = [...new Set([...(s.supportingTerms ?? []), ...generic.filter((t) => !on.includes(t))])];
+  s.positive = {
+    ...Object.fromEntries(on.map((t) => [t, DOMAIN_TITLE_WEIGHT])),
+    ...Object.fromEntries(generic.map((t) => [t, GENERIC_TITLE_WEIGHT])),
+    ...(s.positive ?? {}),
+  };
+}
+
+/**
+ * Make the user's ad-hoc search terms count as titles. `typed` are the
+ * keywords the user entered: those are on-topic whatever they say, because the
+ * user asked for them. The rest of `queries` are Smart Search expansions and
+ * CV terms, judged by addRoleTitles(). Without `typed` every query counts as
+ * typed (older callers and payloads).
+ */
+function addSearchedTitles(cfg: Cfg, queries: string[], typed?: string[]) {
+  const typedSet = new Set((typed ?? queries).map((q) => q.toLowerCase().trim()));
+  // A profession the user typed ("software developer") is not vetoed.
+  const s = cfg.scoring;
+  s.hardOffDomainTitle = (s.hardOffDomainTitle ?? []).filter((t) => ![...typedSet].some((q) => termMatches(q, t.toLowerCase())));
+  addRoleTitles(cfg, queries, (term) => typedSet.has(term));
+}
+
+/** Use CV role titles and skills for discovery, alongside any typed search terms. */
+function configureCvSearch(cfg: Cfg, cvText: string, terms: string[]) {
+  if (!terms.length) return;
+  const roles = new Set(keywordsFromText(cvText, CV_KEYWORD_LIMIT).filter((k) => k.source === "title").map((k) => k.term));
+  const roleTerms = terms.filter((term) => roles.has(term));
+  const skills = terms.filter((term) => !roleTerms.includes(term));
+  const cvLower = cvText.toLowerCase();
+  cfg.scoring.domainVocabulary ??= [...(cfg.scoring.onDomainTitle ?? [])];
+  const vocabulary = cfg.scoring.domainVocabulary;
+  const provenDomain = vocabulary.filter((term) => termMatches(cvLower, term.toLowerCase()));
+  // A CV that proves the domain gets the whole configured vocabulary, so a
+  // spelling the CV does not use ("datacenter", "rechenzentrum") still counts.
+  const domain = provenDomain.length ? vocabulary : [];
+  const translations = roleTerms.flatMap((term) => expandQuery(term).terms.filter((t) => t.source === "translation").map((t) => t.term));
+  cfg.scoring.positive = Object.fromEntries([
+    ...domain.filter((term) => term in cfg.scoring.positive || provenDomain.includes(term))
+      .map((term) => [term, cfg.scoring.positive[term] ?? 12] as const),
+    ...skills.map((term) => [term, cfg.scoring.positive[term] ?? 8] as const),
+  ]);
+  cfg.scoring.negative = {};
+  cfg.scoring.onDomainTitle = [...domain];
+  cfg.scoring.weakOnDomainTitle = [];
+  cfg.scoring.supportingTerms = [];
+  // CV role titles and their translations: "network engineer" is on-topic,
+  // and so is a specific title the CV itself names ("technical consulting
+  // engineer"); a short generic one ("consulting engineer", "it specialist",
+  // "konsultant techniczny") needs domain evidence in the advert.
+  const specific = [...new Set([...roleTerms, ...mineTitles(cvText).keys()])].filter((term) => term.split(/\s+/).length >= 3);
+  addRoleTitles(cfg, [...roleTerms, ...specific, ...translations], (term) => specific.includes(term));
+  // The shipped off-domain vocabulary describes the original owner's scope,
+  // not every user of this tool. A typed Smart Search remains user-directed.
+  // The hard list stays: role nouns of another profession ("developer",
+  // "electrician", "servicetechniker") on a data-center site are not this
+  // CV's job. A profession the CV's own titles name is exempt, as are those a
+  // typed search names (addSearchedTitles).
+  const cvTitles = [...mineTitles(cvText).keys()];
+  cfg.scoring.offDomainTitle = [];
+  cfg.scoring.hardOffDomainTitle = (cfg.scoring.hardOffDomainTitle ?? [])
+    .filter((term) => !cvTitles.some((title) => termMatches(title, term.toLowerCase())));
+  cfg.scoring.cvAlignment = undefined;
+  cfg.scoring.highFitThreshold = 55;
+  cfg.scoring.mediumFitThreshold = 20;
+  cfg.scoring.neutralTitleMinDomainScore = 20;
 }
 
 /** The payload's summary fields, shared by a scrape and --rescore. */
@@ -1367,10 +1474,6 @@ async function main() {
   const cfg = loadConfig();
   const cvText = readCvText().text;
   const cvTerms = cvKeywords({ limit: CV_KEYWORD_LIMIT }).keywords.map((k) => k.term);
-  const cvSearchTerms = [...new Set(cvTerms.flatMap((term) => [
-    term,
-    ...expandQuery(term).terms.filter((t) => t.source === "translation").map((t) => t.term),
-  ]))];
   if (!cvTerms.length && !argVal("--queries") && !args.includes("--rescore")) {
     console.error("Upload a text-based CV before searching; no job titles could be extracted.");
     process.exitCode = 1;
@@ -1384,22 +1487,7 @@ async function main() {
     : null;
 
   if (cvTerms.length) {
-    // The shipped config's network-specific weights and veto lists belong to
-    // another person's CV. Build the relevance contract from this CV instead.
-    cfg.scoring.positive = Object.fromEntries(cvSearchTerms.map((term) => [term, 40]));
-    cfg.scoring.negative = {};
-    cfg.scoring.onDomainTitle = cvSearchTerms;
-    cfg.scoring.weakOnDomainTitle = [];
-    cfg.scoring.offDomainTitle = [];
-    cfg.scoring.hardOffDomainTitle = [];
-    cfg.scoring.supportingTerms = [];
-    cfg.scoring.contextRequired = {};
-    cfg.scoring.cvAlignment = undefined;
-    cfg.scoring.highFitThreshold = 55;
-    cfg.scoring.mediumFitThreshold = 20;
-    // Board titles are often localized ("geodeta" for "surveyor"). Give
-    // one CV-backed role title enough weight for a valid medium match.
-    cfg.scoring.neutralTitleMinDomainScore = 20;
+    configureCvSearch(cfg, cvText, cvTerms);
     cfg.profile.name = "";
     cfg.profile.title = cvTerms[0];
     cfg.profile.homeCity = cvText.match(/\bLOCATION\s*:\s*([^\n]+)/i)?.[1]?.trim() ?? "";
@@ -1408,10 +1496,15 @@ async function main() {
         .map(([, lang, level]) => [lang.toLowerCase(), level.toLowerCase() === "advanced" || level.toLowerCase() === "proficient" ? "C1" : level.toLowerCase() === "elementary" ? "A1" : level.toUpperCase()]),
     );
   }
-  // The terms the user searched for are on-topic titles by definition. Without
-  // this, a Smart Search for "test engineer" only kept postings whose title
-  // matched a CV title, and rejected everything else for lack of domain evidence.
-  if (queryOverride) addSearchedTitles(cfg, queryOverride);
+  // The terms the user typed are on-topic titles by definition. Without this,
+  // a Smart Search for "test engineer" only kept postings whose title matched
+  // a CV title, and rejected everything else for lack of domain evidence.
+  // Smart Search expansions are not typed: a generic one needs domain evidence.
+  const rawTyped = argVal("--typed");
+  const typedQueries = rawTyped === undefined
+    ? undefined
+    : rawTyped.split(",").map((s) => s.trim()).filter(Boolean);
+  if (queryOverride) addSearchedTitles(cfg, queryOverride, typedQueries);
   const jobage = argVal("--jobage") ?? String(cfg.jobageDays);
 
   // CV-derived keywords are appended to every run unless --no-cv-keywords.
@@ -1445,7 +1538,9 @@ async function main() {
     );
   }
 
-  const skippedQueries = applyQueryOverrides(cfg, queryOverride ?? cvSearchTerms, [], cvAlign);
+  // Smart Search adds the CV's own terms to the typed/expanded terms; it does
+  // not replace them. The same title gate filters both lists before scraping.
+  const skippedQueries = applyQueryOverrides(cfg, queryOverride, cvTerms, cvAlign);
   if (queryOverride) console.log(`Ad-hoc queries: ${queryOverride.join(", ")}`);
   if (skippedQueries.length) {
     console.log(`Skipped queries the title gate would reject: ${skippedQueries.join(", ")}`);
@@ -1999,6 +2094,7 @@ async function main() {
     lastScope: SCOPE,
     // The ad-hoc search terms, so --rescore judges these jobs by the same titles.
     adhocQueries: queryOverride ?? undefined,
+    adhocTyped: queryOverride ? typedQueries : undefined,
     cv: readCvMeta(),
     health,
     jobs: all,
@@ -2062,26 +2158,18 @@ async function main() {
  */
 async function rescore() {
   const cfg = loadConfig();
+  const cvText = readCvText().text;
   const cvTerms = cvKeywords().keywords.map((k) => k.term);
   if (cvTerms.length) {
-    const titles = [...new Set(cvTerms.flatMap((term) => [term,
-      ...expandQuery(term).terms.filter((t) => t.source === "translation").map((t) => t.term),
-    ]))];
-    cfg.scoring.positive = Object.fromEntries(titles.map((term) => [term, 40]));
-    cfg.scoring.negative = {};
-    cfg.scoring.onDomainTitle = titles;
-    cfg.scoring.offDomainTitle = [];
-    cfg.scoring.hardOffDomainTitle = [];
-    cfg.scoring.weakOnDomainTitle = [];
-    cfg.scoring.supportingTerms = [];
-    cfg.scoring.contextRequired = {};
-    cfg.scoring.cvAlignment = undefined;
-    cfg.scoring.highFitThreshold = 55;
-    cfg.scoring.neutralTitleMinDomainScore = 20;
+    configureCvSearch(cfg, cvText, cvTerms);
   }
   const path = join(DATA, "jobs.json");
   const payload = JSON.parse(readFileSync(path, "utf8"));
-  if (Array.isArray(payload.adhocQueries) && payload.adhocQueries.length) addSearchedTitles(cfg, payload.adhocQueries);
+  // Payloads from before adhocTyped was stored cannot tell typed keywords from
+  // expansions; judge them all as expansions rather than vouch for them all.
+  if (Array.isArray(payload.adhocQueries) && payload.adhocQueries.length) {
+    addSearchedTitles(cfg, payload.adhocQueries, Array.isArray(payload.adhocTyped) ? payload.adhocTyped : []);
+  }
   const cvAlign = await loadCvAlignment(cfg);
   const before: Job[] = payload.jobs ?? [];
 
@@ -2154,6 +2242,7 @@ export {
   assessStoredJob,
   applyQueryOverrides,
   addSearchedTitles,
+  configureCvSearch,
   loadConfig,
   buildCvAlignment,
 };

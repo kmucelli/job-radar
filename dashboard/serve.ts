@@ -33,7 +33,7 @@ import {
   MAX_ADHOC_QUERIES,
   MAX_EXPANSIONS,
 } from "./keyword-expand.ts";
-import { cvKeywords } from "./cv-keywords.ts";
+import { combineSearchTerms, cvKeywords } from "./cv-keywords.ts";
 import { jobIdentity } from "./job-identity.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -202,9 +202,8 @@ function stopScrape(reason: string): boolean {
       // kill() would only end the scraper itself and leave every portal CLI it
       // spawned running (and still writing jobs.json). /T takes the tree down.
       spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" });
-    } else {
-      scrapeProc?.kill();
     }
+    scrapeProc?.kill("SIGKILL");
   } catch {
     /* already gone */
   }
@@ -212,6 +211,9 @@ function stopScrape(reason: string): boolean {
   scrapeState.running = false;
   scrapeState.finishedAt = new Date().toISOString();
   scrapeState.exitCode = -1;
+  if (scrapeState.progress) {
+    scrapeState.progress = { ...scrapeState.progress, label: "Cancelled" };
+  }
   scrapeState.log += `\n${reason}\n`;
   return true;
 }
@@ -702,9 +704,23 @@ Bun.serve({
         dropped = out.slice(MAX_ADHOC_QUERIES);
       }
 
+      // Include the current CV automatically, even when the user has typed
+      // their own Smart Search terms. Keep typed terms first and deduplicate.
+      const combined = adhocQueryList(combineSearchTerms(finalQueries, cvKeywords({ limit: 12 }).keywords));
+      if (combined.error) return json({ error: combined.error }, 400);
+      finalQueries = combined.queries;
+
+      // The keywords the user typed, as opposed to Smart Search expansions and
+      // CV terms. Only these count as on-topic titles without domain evidence.
+      // Absent (older clients) = every query counts as typed, as before.
+      const typed = body?.typed === undefined
+        ? (expand ? clean : undefined)
+        : (Array.isArray(body.typed) ? adhocQueryList(body.typed).queries : []);
+
       const started = startScrape(jobage, scope, [
         "--queries",
         finalQueries.join(","),
+        ...(typed ? ["--typed", typed.join(",")] : []),
       ]);
       return json(
         { started, queries: finalQueries, dropped, state: scrapeState },

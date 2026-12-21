@@ -77,7 +77,10 @@
     "virtualization": ["virtualisation"],
     "optimization": ["optimisation"],
     "analyzer": ["analyser"],
-    "presales": ["pre-sales", "pre sales"]
+    "presales": ["pre-sales", "pre sales"],
+    "sd-wan": ["sdwan", "sd wan"],
+    "nx-os": ["nxos", "nx os"],
+    "ci/cd": ["cicd", "ci cd"]
   },
 
   "modifiers": [
@@ -328,6 +331,8 @@
     "check point": "network security",
     "cissp": "network security",
     "mpls": "routing & switching",
+    "sd-wan": "routing & switching",
+    "sdwan": "routing & switching",
     "itil": "support tiers",
     "servicenow": "support tiers",
     "presales": "presales / solutions engineering"

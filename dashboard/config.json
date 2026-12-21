@@ -729,6 +729,7 @@
       "project manager", "program manager", "product manager", "product owner", "scrum master", "delivery manager",
       "sales manager", "account manager", "account executive", "sprzedaży",
       "electrician", "elektryk", "elektromonter", "hvac", "cooling", "chłodzenia",
+      "einkäufer", "projekteinkäufer", "montagetechniker", "servicetechniker", "mechaniker", "mechanik",
       "computer vision"
     ],
     "_supportingTermsComment": "Positive terms that raise the score of a relevant job but are no evidence of the domain on their own: they appear on every DevOps and software posting. Excluded from the domain evidence above.",

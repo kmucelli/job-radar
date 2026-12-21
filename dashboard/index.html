@@ -1666,6 +1666,8 @@
             <div class="scrape-status" style="color: var(--success);">Done!</div>
             <button class="btn btn-primary" style="margin-top:0.5rem; width:100%;" onclick="location.reload()">Reload Page</button>
           `;
+        } else if (scrapeState.exitCode === -1 && p && p.label === 'Cancelled') {
+          statusHtml = html`<div class="scrape-status" style="color: var(--muted);">Cancelled</div>`;
         } else if (scrapeState.exitCode !== null || scrapeState.error) {
           statusHtml = html`<div class="scrape-status" style="color: var(--error);">Failed: ${scrapeState.error || 'Exit code ' + scrapeState.exitCode}</div>`;
         }
@@ -2059,6 +2061,7 @@
 
 
           <div class="smart-sec-title">From your CV</div>
+          <div class="smart-sub muted">These CV terms are automatically included when you search. Pick one above only if you want to explore its related terms too.</div>
           ${safe(cvHtml)}
 
           ${runAtTop ? safe('') : safe(runBtn)}
@@ -3298,6 +3301,7 @@
               scrapeState.exitCode = null;
               scrapeState.progress = { done: 0, total: 0, percent: 0, label: 'Starting…' };
               document.getElementById('scrape-panel').innerHTML = renderScrapeContent();
+              bindScrape();
               
               const res = await fetch('/api/scrape?jobage=' + jobage + '&scope=' + encodeURIComponent(scope), { method: 'POST' });
               if (res.status === 409) {
@@ -3323,29 +3327,48 @@
 
         /**
          * Cancel is rendered by both the Scraper and Smart Search views (same
-         * id, never both at once), so both bind functions call this.
+         * id, never both at once). Delegate on #scrape-panel so the button
+         * always works regardless of which render path drew it.
          */
-        const bindScrapeCancel = () => {
-          const cancelBtn = document.getElementById('btn-scrape-cancel');
+        let scrapeCancelling = false;
+        const cancelRunningScrape = async (cancelBtn) => {
+          if (scrapeCancelling) return;
+          scrapeCancelling = true;
+          if (scrapePollTimer) { clearInterval(scrapePollTimer); scrapePollTimer = null; }
           if (cancelBtn) {
-            cancelBtn.addEventListener('click', async () => {
-              cancelBtn.disabled = true;
-              try {
-                await fetch('/api/scrape/cancel', { method: 'POST' });
-              } catch (e) {
-                scrapeState.error = 'Cancel failed: ' + e.message;
-              }
-              // Pull the authoritative state back rather than assuming.
-              try {
-                const s = await fetch('/api/scrape').then(r => r.json());
-                scrapeState.running = s.running;
-                scrapeState.exitCode = s.exitCode;
-                scrapeState.progress = s.progress;
-              } catch { /* poll will correct it */ }
-              document.getElementById('scrape-panel').innerHTML = renderScrapeContent();
-              bindScrape();
-            });
+            cancelBtn.disabled = true;
+            cancelBtn.textContent = 'Cancelling…';
           }
+          try {
+            await fetch('/api/scrape/cancel', { method: 'POST' });
+          } catch (e) {
+            scrapeState.error = 'Cancel failed: ' + e.message;
+          }
+          // Pull the authoritative state back rather than assuming.
+          try {
+            const s = await fetch('/api/scrape').then(r => r.json());
+            scrapeState.running = s.running;
+            scrapeState.exitCode = s.exitCode;
+            scrapeState.progress = s.progress;
+          } catch { /* poll will correct it */ }
+          scrapeCancelling = false;
+          const panel = document.getElementById('scrape-panel');
+          if (panel) {
+            panel.innerHTML = renderScrapeContent();
+            bindScrape();
+          }
+          if (scrapeState.running) startScrapePoll();
+        };
+
+        const bindScrapeCancel = () => {
+          const panel = document.getElementById('scrape-panel');
+          if (!panel || panel.dataset.cancelDelegated) return;
+          panel.dataset.cancelDelegated = '1';
+          panel.addEventListener('click', (e) => {
+            const btn = e.target && e.target.closest ? e.target.closest('#btn-scrape-cancel') : null;
+            if (!btn || btn.disabled) return;
+            cancelRunningScrape(btn);
+          });
         };
 
         // -------------------------------------------------------------------
@@ -3629,8 +3652,10 @@
                     method: 'POST',
                     headers: { 'content-type': 'application/json' },
                     // Expansion already happened in the preview above, so the
-                    // server must not expand a second time.
-                    body: JSON.stringify({ queries: terms, expand: false }),
+                    // server must not expand a second time. `typed` tells the
+                    // scraper which terms the user entered: their expansions
+                    // must show domain evidence in the advert to be kept.
+                    body: JSON.stringify({ queries: terms, typed: smartState.keywords, expand: false }),
                   },
                 );
                 if (res.status === 409) { startScrapePoll(); return; }
@@ -3696,12 +3721,26 @@
               
               const panel = document.getElementById('scrape-panel');
               if (panel) {
-                panel.innerHTML = renderScrapeContent();
-                if (!scrapeState.running) bindScrape();
+                const existingProg = panel.querySelector('.scrape-progress');
+                const existingCancel = panel.querySelector('#btn-scrape-cancel');
+                if (scrapeState.running && existingProg && existingCancel) {
+                  // Update progress and elapsed time in place so polling never
+                  // destroys the Cancel button mid-click or steals focus.
+                  const tmp = document.createElement('div');
+                  tmp.innerHTML = renderScrapeProgress();
+                  if (tmp.firstElementChild) existingProg.replaceWith(tmp.firstElementChild);
+                  const statusEl = panel.querySelector('.scrape-status');
+                  if (statusEl && scrapeState.startedAt) {
+                    const elapsed = Math.floor((Date.now() - new Date(scrapeState.startedAt).getTime()) / 1000);
+                    statusEl.innerHTML = '<span class="spinner"></span> Running... ' + elapsed + 's';
+                  }
+                } else if (smartState.open) {
+                  rerenderSmart();
+                } else {
+                  panel.innerHTML = renderScrapeContent();
+                  bindScrape();
+                }
               }
-              // Keep Smart Search's Run button in step with the scrape state —
-              // it must stay disabled for the whole run, however the run began.
-              if (smartState.open) rerenderSmart();
               
               if (!state.running) {
                 clearInterval(scrapePollTimer);
@@ -3802,7 +3841,7 @@
               scrapeState.progress = state.progress || null;
               scrapeState.startedAt = state.startedAt || null;
               const panel = document.getElementById('scrape-panel');
-              if (panel) panel.innerHTML = renderScrapeContent();
+              if (panel) { panel.innerHTML = renderScrapeContent(); bindScrape(); }
               startScrapePoll();
             })
             .catch(() => {});

@@ -22,7 +22,7 @@ export interface CvKeyword {
   /** Higher is a better match for the CV. Drives ordering and the UI badge. */
   score: number;
   reason: string;
-  source: "title" | "role+tech" | "family";
+  source: "title" | "role+tech" | "family" | "skill";
 }
 
 export interface CvKeywordResult {
@@ -428,9 +428,12 @@ const NOT_A_TITLE = [
  */
 export function mineTitles(text: string): Map<string, number> {
   const found = new Map<string, number>();
+  // Product names such as "UCS Manager" are skills, not job titles. Keep
+  // heading-free CVs intact, but exclude the skills block in structured CVs.
+  const prose = text.replace(/(?:^|\n)SKILLS\s*\n[\s\S]*?(?=\nWORK EXPERIENCE\b)/i, "\n");
   // PDF text runs often split in the middle of a title ("Land\nSurveyor").
   // Sentence and bullet boundaries are meaningful; run boundaries are not.
-  const lines = text.replace(/\s*\n\s*/g, " ").split(/[•\u2022|;,.!?]+|\s+or\s+/i);
+  const lines = prose.replace(/\s*\n\s*/g, " ").split(/[•\u2022|;,.!?]+|\s+or\s+/i);
 
   for (const raw of lines) {
     // Trailing abbreviation dots ("Infra.") would otherwise survive into the
@@ -441,6 +444,7 @@ export function mineTitles(text: string): Map<string, number> {
 
     for (let i = 0; i < words.length; i++) {
       if (!ROLE_NOUNS.includes(words[i])) continue;
+      if (words[i] === "manager" && words[i - 1] === "ucs") continue;
       // Take up to 4 words of context before the role noun. Real CV titles run
       // long ("solution validation services consulting engineer"), and stopping
       // at 3 clipped them into generic stubs.
@@ -548,9 +552,34 @@ export function keywordsFromText(text: string, limit = 12): CvKeyword[] {
     // Keep distinct long titles, but not every trailing fragment of one.
     if (k.term.split(" ").length > 1 && ranked.some((other) => other !== k && other.term.endsWith(` ${k.term}`) && other.term.split(" ").length <= 3)) continue;
     keywords.push(k);
+    if (keywords.length >= Math.min(limit, 6)) break;
+  }
+  // Skills are extracted from the CV itself, not from Smart Search. The
+  // vocabulary only identifies searchable technologies, and never inserts an
+  // absent skill. Keep roles first so a long skills section cannot crowd them.
+  const config = JSON.parse(readFileSync(join(HERE, "config.json"), "utf8"));
+  const candidates = new Set<string>([
+    ...Object.keys(config.scoring.positive),
+    ...config.scoring.cvAlignment.vocabulary,
+  ]);
+  const skillText = normalize(text);
+  const skills = [...candidates]
+    .map((term) => normalize(term))
+    .filter((term) => term.length >= 3 && !ROLE_NOUNS.some((noun) => term.includes(noun)) &&
+      !["network", "routing", "switching", "data center", "datacenter", "data centre", "datacentre"].includes(term) &&
+      new RegExp(`(^|[^a-z0-9])${term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9])`).test(skillText))
+    .sort((a, b) => (config.scoring.positive[b] ?? 0) - (config.scoring.positive[a] ?? 0) || a.localeCompare(b));
+  for (const term of skills) {
     if (keywords.length >= limit) break;
+    if (keywords.some((keyword) => keyword.term === term)) continue;
+    keywords.push({ term, score: 10, reason: "skill explicitly named in CV", source: "skill" });
   }
   return keywords;
+}
+
+/** Preserve typed search terms first, then add CV roles and skills without duplicates. */
+export function combineSearchTerms(typed: string[], cv: CvKeyword[]): string[] {
+  return [...new Set([...typed, ...cv.map((keyword) => keyword.term)].map((term) => normalize(term)).filter(Boolean))];
 }
 
 // ---------------------------------------------------------------------------
