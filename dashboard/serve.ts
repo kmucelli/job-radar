@@ -261,6 +261,18 @@ function cvMeta() {
   return { current, history };
 }
 
+/** In-memory cache of cvKeywords() keyed by the active CV filename, so API calls never re-parse the PDF unnecessarily. */
+let cvKwCache: { storedAs: string | null; limit: number; result: ReturnType<typeof cvKeywords> } | null = null;
+function cachedCvKeywords(limit = 12) {
+  const storedAs: string | null = cvMeta().current?.storedAs ?? null;
+  if (cvKwCache && cvKwCache.storedAs === storedAs && cvKwCache.limit === limit) {
+    return cvKwCache.result;
+  }
+  const result = cvKeywords({ limit });
+  cvKwCache = { storedAs, limit, result };
+  return result;
+}
+
 /** Strip any path component and anything that is not a safe filename char. */
 function safeName(name: string) {
   const base = name.replace(/^.*[\\/]/, "");
@@ -551,6 +563,7 @@ async function handleCvUpload(req: Request): Promise<Response> {
     uploadedAt: new Date().toISOString(),
   };
   writeFileSync(join(CVDIR, "current.json"), JSON.stringify(meta, null, 2));
+  cvKwCache = null;
 
   return json({ ok: true, cv: meta });
 }
@@ -610,7 +623,7 @@ Bun.serve({
       // argument to a spawned process.
       const scope = (url.searchParams.get("scope") ?? "ALL").toUpperCase();
       if (!SCOPES.includes(scope)) return json({ error: `bad scope '${scope}'` }, 400);
-      if (!cvKeywords().keywords.length) return json({ error: "Upload a text-based CV with job titles before searching." }, 400);
+      if (!cachedCvKeywords().keywords.length) return json({ error: "Upload a text-based CV with job titles before searching." }, 400);
       const started = startScrape(jobage, scope);
       return json({ started, state: scrapeState }, started ? 202 : 409);
     }
@@ -650,7 +663,7 @@ Bun.serve({
     // --- CV-derived keywords ------------------------------------------------
     if (p === "/api/cv/keywords" && req.method === "GET") {
       try {
-        return json(cvKeywords({ limit: 12 }));
+        return json(cachedCvKeywords(12));
       } catch (e) {
         return json({ error: String(e), keywords: [], empty: true }, 500);
       }
@@ -706,7 +719,7 @@ Bun.serve({
 
       // Include the current CV automatically, even when the user has typed
       // their own Smart Search terms. Keep typed terms first and deduplicate.
-      const combined = adhocQueryList(combineSearchTerms(finalQueries, cvKeywords({ limit: 12 }).keywords));
+      const combined = adhocQueryList(combineSearchTerms(finalQueries, cachedCvKeywords(12).keywords));
       if (combined.error) return json({ error: combined.error }, 400);
       finalQueries = combined.queries;
 

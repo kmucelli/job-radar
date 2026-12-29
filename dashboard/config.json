@@ -51,14 +51,11 @@
       "queries": [
         "network architect",
         "network engineer",
-        "data center",
-        "network automation",
         "inzynier sieci",
         "data center network engineer",
         "network automation engineer",
         "cisco network engineer",
-        "solution validation engineer",
-        "network test automation"
+        "solution validation engineer"
       ],
       "limit": 50,
       "scopes": [
@@ -82,9 +79,7 @@
         "network architect",
         "data center network engineer",
         "network automation engineer",
-        "cisco network engineer",
-        "solution validation engineer",
-        "network test automation"
+        "cisco network engineer"
       ],
       "limit": 25,
       "scopes": [
@@ -192,9 +187,7 @@
         "network architect",
         "data center network engineer",
         "network automation engineer",
-        "cisco network engineer",
-        "solution validation engineer",
-        "network test automation"
+        "cisco network engineer"
       ],
       "limit": 25,
       "_note": "Germany scope. Reuses the shared linkedin-search CLI via 'cli'. localMarket:true means the strict remote-from-Poland gate does NOT apply here — a Berlin/Amsterdam on-site role is a valid answer to 'search in Germany/Netherlands'. The EU Remote lane keeps the strict gate.",
@@ -244,9 +237,7 @@
         "network architect",
         "data center network engineer",
         "network automation engineer",
-        "cisco network engineer",
-        "solution validation engineer",
-        "network test automation"
+        "cisco network engineer"
       ],
       "limit": 25,
       "_note": "Netherlands scope, sharing the linkedin-search CLI via 'cli'. localMarket:true means the strict remote-from-Poland gate does NOT apply here — a Berlin/Amsterdam on-site role is a valid answer to 'search in Germany/Netherlands'. The EU Remote lane keeps the strict gate.",
@@ -608,7 +599,15 @@
       "switzerland only",
       "must be based in switzerland",
       "norway only",
-      "must be based in norway"
+      "must be based in norway",
+      "singapore only",
+      "based in singapore",
+      "east coast only",
+      "west coast only",
+      "remote uk",
+      "uk remote",
+      "london, uk",
+      "north america only"
     ],
     "requireGermanLanguage": [
       "verhandlungssichere deutschkenntnisse",
@@ -669,6 +668,11 @@
     "negative": {
       "junior": -25,
       "intern": -40,
+      "internship": -40,
+      "werkstudent": -40,
+      "working student": -40,
+      "trainee": -30,
+      "apprentice": -35,
       "stażyst": -40,
       "praktyk": -40,
       "helpdesk": -30,

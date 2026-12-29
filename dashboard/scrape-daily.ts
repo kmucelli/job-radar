@@ -25,7 +25,7 @@ import { languageRequirements, LANGUAGE_FORMS, LANGUAGE_LABELS, type LanguageReq
 import { fetchBulldogjob, fetchDevitJobs, fetchEures, fetchJobicy, fetchOlx, fetchWeWorkRemotely } from "./sources.ts";
 import { fetchCareers, loadCompanies, summarizeCareers } from "./careers.ts";
 import { cvKeywords, keywordsFromText, mineTitles, readCvText } from "./cv-keywords.ts";
-import { expandQuery } from "./keyword-expand.ts";
+import { expandQuery, loadMap, normalize, type Lang } from "./keyword-expand.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "..");
@@ -319,12 +319,40 @@ function runCliJson(
  * from anywhere in the EU (or from Poland specifically, or on a B2B contract),
  * and carries no phrase that restricts it to a single country.
  */
+/** Non-EU countries/cities/regions that disqualify an EU-remote posting when named in the title. */
+const NON_EU_TITLE_RE =
+  /\b(singapore|united kingdom|uk|london|united states|usa|u\.s\.a?\.|east coast|west coast|canada|australia|india|japan|dubai|uae|israel|switzerland|norway|dach|latam|apac)\b/i;
+
+/** Positive pan-EU / Poland / worldwide markers in a structured location field. */
+const EU_LOCATION_OK_RE =
+  /\b(poland|polska|europe|european union|eu|emea|worldwide|anywhere|global)\b/i;
+
+/** Specific non-Poland countries/cities in a structured location field. */
+const RESTRICTED_COUNTRY_RE =
+  /\b(germany|deutschland|netherlands|holland|france|spain|italy|portugal|belgium|austria|sweden|denmark|finland|ireland|czechia|czech republic|romania|united kingdom|uk|london|switzerland|norway|united states|usa|canada|singapore|australia|india|israel)\b/i;
+
 function euEligible(
   raw: any,
   cfg: Cfg,
 ): { ok: boolean; evidence?: string; germanGate: boolean } {
+  const title = String(raw.title ?? "");
+  if (NON_EU_TITLE_RE.test(title) && !/\b(poland|eu|europe)\b/i.test(title)) {
+    return { ok: false, germanGate: false };
+  }
+
+  // When a structured location restriction names specific countries/cities
+  // (e.g. "UK", "London, UK", "Denmark, Portugal, UK", "Austria, Germany, Switzerland")
+  // without including Poland or a pan-European/worldwide marker, the role is
+  // not performable from Poland even if the description says "fully remote" or "EMEA".
+  const locField = [raw.location ?? "", raw.candidate_required_location ?? "", (raw.regions ?? []).join(", ")]
+    .join(" ")
+    .trim();
+  if (locField && RESTRICTED_COUNTRY_RE.test(locField) && !EU_LOCATION_OK_RE.test(locField)) {
+    return { ok: false, germanGate: false };
+  }
+
   const hay = [
-    raw.title ?? "",
+    title,
     raw.location ?? "",
     raw.description ?? "",
     raw.candidate_required_location ?? "",
@@ -615,7 +643,7 @@ async function fetchRemotive(
           remote: true,
         });
       }
-      await new Promise((r2) => setTimeout(r2, 1500));
+      await new Promise((r2) => setTimeout(r2, 600));
     } catch (e) {
       return { results: out, error: String(e) };
     }
@@ -651,7 +679,7 @@ async function fetchArbeitnow(
           remote: true,
         });
       }
-      await new Promise((r2) => setTimeout(r2, 1500));
+      await new Promise((r2) => setTimeout(r2, 500));
     } catch (e) {
       return { results: out, error: String(e) };
     }
@@ -693,6 +721,15 @@ async function fetchRemoteOk(endpoint: string): Promise<{ results: any[]; error?
  * Their terms ask that results link back to the Himalayas URL and name them as
  * the source; the dashboard does both via the card link and the portal badge.
  */
+/** Compact display label for Himalayas' huge country-restriction lists (often 50-200 countries). */
+function summarizeHimalayasLocation(locs: string[]): string {
+  if (!locs.length) return "Worldwide";
+  if (locs.length <= 6) return locs.join(", ");
+  const hasPoland = locs.some((l) => /^poland$/i.test(l.trim()));
+  if (locs.length >= 100) return hasPoland ? `Worldwide (${locs.length} countries, incl. Poland)` : `Worldwide (${locs.length} countries)`;
+  return hasPoland ? `Europe / ${locs.length} countries (incl. Poland)` : `${locs.length} countries`;
+}
+
 async function fetchHimalayas(
   endpoint: string,
   queries: string[],
@@ -702,47 +739,49 @@ async function fetchHimalayas(
   let error: string | undefined;
   // An empty country list means "no country filter" — one unrestricted pass.
   const targets = countries.length ? countries : [""];
+  const pairs: { country: string; q: string }[] = [];
+  for (const country of targets) for (const q of queries) pairs.push({ country, q });
 
-  for (const country of targets) {
-    for (const q of queries) {
-      try {
-        const u = new URL(endpoint);
-        u.searchParams.set("q", q);
-        if (country) u.searchParams.set("country", country);
-        u.searchParams.set("sort", "recent");
-        const r = await fetch(u, {
-          headers: { "User-Agent": "job-radar/1.0 (personal use)" },
-        });
-        if (!r.ok) {
-          error = `HTTP ${r.status}`;
-          continue;
-        }
-        const j: any = await r.json();
-        for (const x of j.jobs ?? []) {
-          const locs: string[] = x.locationRestrictions ?? [];
-          out.push({
-            id: String(x.guid ?? x.applicationLink),
-            title: x.title,
-            company: x.companyName,
-            url: x.applicationLink,
-            // No restrictions listed means the role is open worldwide, which the
-            // EU gate recognises via its "worldwide" allow phrase.
-            location: locs.length ? locs.join(", ") : "Worldwide",
-            salary:
-              x.minSalary && x.maxSalary
-                ? `${x.currency ?? ""} ${x.minSalary}-${x.maxSalary} ${x.salaryPeriod ?? ""}`.trim()
-                : null,
-            date: x.pubDate ?? null,
-            technologies: x.categories ?? [],
-            description: String(x.description ?? x.excerpt ?? "").replace(/<[^>]+>/g, " "),
-            remote: true,
-          });
-        }
-      } catch (e) {
-        error = String(e);
+  await pool(pairs, 4, async ({ country, q }) => {
+    try {
+      const u = new URL(endpoint);
+      u.searchParams.set("q", q);
+      if (country) u.searchParams.set("country", country);
+      u.searchParams.set("sort", "recent");
+      const r = await fetch(u, {
+        headers: { "User-Agent": "job-radar/1.0 (personal use)" },
+        signal: AbortSignal.timeout(25_000),
+      });
+      if (!r.ok) {
+        error = `HTTP ${r.status}`;
+        return;
       }
+      const j: any = await r.json();
+      for (const x of j.jobs ?? []) {
+        const locs: string[] = x.locationRestrictions ?? [];
+        out.push({
+          id: String(x.guid ?? x.applicationLink),
+          title: x.title,
+          company: x.companyName,
+          url: x.applicationLink,
+          // Keep display location compact while passing full country list in `regions`
+          // so euEligible() still sees every restriction accurately.
+          location: summarizeHimalayasLocation(locs),
+          regions: locs,
+          salary:
+            x.minSalary && x.maxSalary
+              ? `${x.currency ?? ""} ${x.minSalary}-${x.maxSalary} ${x.salaryPeriod ?? ""}`.trim()
+              : null,
+          date: x.pubDate ?? null,
+          technologies: x.categories ?? [],
+          description: String(x.description ?? x.excerpt ?? "").replace(/<[^>]+>/g, " "),
+          remote: true,
+        });
+      }
+    } catch (e) {
+      error = String(e);
     }
-  }
+  });
   return { results: out, error };
 }
 
@@ -843,7 +882,7 @@ async function fetchArbeitsagentur(
   const out: any[] = [];
   let error: string | undefined;
 
-  for (const q of queries) {
+  await pool(queries, 4, async (q) => {
     try {
       const u = new URL(endpoint);
       u.searchParams.set("was", q);
@@ -858,10 +897,11 @@ async function fetchArbeitsagentur(
           "X-API-Key": "jobboerse-jobsuche",
           "User-Agent": "job-radar/1.0 (personal use)",
         },
+        signal: AbortSignal.timeout(25_000),
       });
       if (!r.ok) {
         error = `HTTP ${r.status}`;
-        continue;
+        return;
       }
       const j: any = await r.json();
       for (const x of j.ergebnisliste ?? []) {
@@ -892,7 +932,7 @@ async function fetchArbeitsagentur(
     } catch (e) {
       error = String(e);
     }
-  }
+  });
   return { results: out, error };
 }
 
@@ -1259,7 +1299,9 @@ function addSearchedTitles(cfg: Cfg, queries: string[], typed?: string[]) {
   const typedSet = new Set((typed ?? queries).map((q) => q.toLowerCase().trim()));
   // A profession the user typed ("software developer") is not vetoed.
   const s = cfg.scoring;
-  s.hardOffDomainTitle = (s.hardOffDomainTitle ?? []).filter((t) => ![...typedSet].some((q) => termMatches(q, t.toLowerCase())));
+  const notTyped = (t: string) => ![...typedSet].some((q) => termMatches(q, t.toLowerCase()));
+  s.hardOffDomainTitle = (s.hardOffDomainTitle ?? []).filter(notTyped);
+  s.offDomainTitle = (s.offDomainTitle ?? []).filter(notTyped);
   addRoleTitles(cfg, queries, (term) => typedSet.has(term));
 }
 
@@ -1277,12 +1319,18 @@ function configureCvSearch(cfg: Cfg, cvText: string, terms: string[]) {
   // spelling the CV does not use ("datacenter", "rechenzentrum") still counts.
   const domain = provenDomain.length ? vocabulary : [];
   const translations = roleTerms.flatMap((term) => expandQuery(term).terms.filter((t) => t.source === "translation").map((t) => t.term));
+  const cvTitles = [...mineTitles(cvText).keys()];
+  const notInCvTitle = (term: string) => !cvTitles.some((title) => termMatches(title, term.toLowerCase()));
   cfg.scoring.positive = Object.fromEntries([
     ...domain.filter((term) => term in cfg.scoring.positive || provenDomain.includes(term))
       .map((term) => [term, cfg.scoring.positive[term] ?? 12] as const),
     ...skills.map((term) => [term, cfg.scoring.positive[term] ?? 8] as const),
   ]);
-  cfg.scoring.negative = {};
+  // Keep negative signals (intern, junior, helpdesk, recruiter, ...) except any
+  // term that appears in the CV's own job titles (e.g. a junior candidate).
+  cfg.scoring.negative = Object.fromEntries(
+    Object.entries(cfg.scoring.negative ?? {}).filter(([term]) => notInCvTitle(term)),
+  );
   cfg.scoring.onDomainTitle = [...domain];
   cfg.scoring.weakOnDomainTitle = [];
   cfg.scoring.supportingTerms = [];
@@ -1290,18 +1338,14 @@ function configureCvSearch(cfg: Cfg, cvText: string, terms: string[]) {
   // and so is a specific title the CV itself names ("technical consulting
   // engineer"); a short generic one ("consulting engineer", "it specialist",
   // "konsultant techniczny") needs domain evidence in the advert.
-  const specific = [...new Set([...roleTerms, ...mineTitles(cvText).keys()])].filter((term) => term.split(/\s+/).length >= 3);
+  const specific = [...new Set([...roleTerms, ...cvTitles])].filter((term) => term.split(/\s+/).length >= 3);
   addRoleTitles(cfg, [...roleTerms, ...specific, ...translations], (term) => specific.includes(term));
-  // The shipped off-domain vocabulary describes the original owner's scope,
-  // not every user of this tool. A typed Smart Search remains user-directed.
-  // The hard list stays: role nouns of another profession ("developer",
-  // "electrician", "servicetechniker") on a data-center site are not this
-  // CV's job. A profession the CV's own titles name is exempt, as are those a
-  // typed search names (addSearchedTitles).
-  const cvTitles = [...mineTitles(cvText).keys()];
-  cfg.scoring.offDomainTitle = [];
-  cfg.scoring.hardOffDomainTitle = (cfg.scoring.hardOffDomainTitle ?? [])
-    .filter((term) => !cvTitles.some((title) => termMatches(title, term.toLowerCase())));
+  // Keep both offDomainTitle and hardOffDomainTitle, exempting any discipline
+  // named in the CV's own job titles (and typed searches in addSearchedTitles).
+  // That way a developer CV keeps developer jobs, while a network CV drops
+  // unrelated Fullstack/Backend/Marketing/Procurement roles.
+  cfg.scoring.offDomainTitle = (cfg.scoring.offDomainTitle ?? []).filter(notInCvTitle);
+  cfg.scoring.hardOffDomainTitle = (cfg.scoring.hardOffDomainTitle ?? []).filter(notInCvTitle);
   cfg.scoring.cvAlignment = undefined;
   cfg.scoring.highFitThreshold = 55;
   cfg.scoring.mediumFitThreshold = 20;
@@ -1376,6 +1420,44 @@ function readCvMeta() {
  *
  * Returns the queries skipped by the second prune, for the run log.
  */
+let nativeQueryMap: Map<string, Lang> | null = null;
+
+/**
+ * Identify whether a search query is a native-language (PL/DE/NL) title rather
+ * than English. Used to route Polish titles only to PL boards, German titles
+ * only to DE boards, and Dutch titles only to NL boards — avoiding wasted
+ * cross-market HTTP calls on every scrape.
+ */
+function queryLanguage(q: string): Lang | null {
+  if (!nativeQueryMap) {
+    nativeQueryMap = new Map();
+    const map = loadMap();
+    for (const g of map.synonyms ?? []) {
+      for (const lang of ["pl", "de", "nl"] as Lang[]) {
+        for (const t of g[lang] ?? []) nativeQueryMap.set(normalize(t), lang);
+      }
+    }
+  }
+  const norm = normalize(q);
+  const direct = nativeQueryMap.get(norm);
+  if (direct) return direct;
+  if (/\b(inzynier|sieci|sieciow\w*|specjalista|architekt|konsultant|wdrozen|sprzedazy|bezpieczenstwa|geodeta|analityk|testow)\b/.test(norm)) return "pl";
+  if (/\b(netzwerk\w*|rechenzentrum\w*|vertriebs\w*|ingenieur\w*|berater|sicherheits\w*|systemadministrator|testautomatisierer|vermessungs\w*)\b/.test(norm)) return "de";
+  if (/\b(netwerk\w*|beheerder|systeembeheerder|technisch consultant|testautomatiseerder|landmeter)\b/.test(norm)) return "nl";
+  return null;
+}
+
+const LANG_SCOPE: Record<Lang, string> = { pl: "PL", de: "DE", nl: "NL" };
+
+/** True when a source's scopes/region match a query's language (English matches every source). */
+function sourceAcceptsQuery(q: string, scopes?: string[], region?: string): boolean {
+  const lang = queryLanguage(q);
+  if (!lang) return true;
+  const want = LANG_SCOPE[lang];
+  if (scopes && scopes.length) return scopes.includes(want);
+  return region === want;
+}
+
 function applyQueryOverrides(
   cfg: Cfg,
   override: string[] | null,
@@ -1383,6 +1465,7 @@ function applyQueryOverrides(
   cv: CvAlignment | null = null,
 ): string[] {
   const wordsOf = (q: string) => q.toLowerCase().split(/[^\p{L}\p{N}+#.]+/u).filter(Boolean);
+  const hyphenFold = (q: string) => q.toLowerCase().replace(/-/g, " ").replace(/\s+/g, " ").trim();
   const coveredBy = (q: string, others: string[]) => {
     const w = new Set(wordsOf(q));
     return others.some((o) => {
@@ -1394,13 +1477,14 @@ function applyQueryOverrides(
   const extras = [...extra].sort((a, b) => wordsOf(a).length - wordsOf(b).length);
   const skipped = new Set<string>();
 
-  const merge = (existing: string[] | undefined): string[] => {
+  const merge = (existing: string[] | undefined, scopes?: string[], region?: string): string[] => {
     const out: string[] = [];
     const seen = new Set<string>();
     const add = (q: string, isExtra: boolean) => {
       const t = String(q).trim();
-      const k = t.toLowerCase();
+      const k = hyphenFold(t);
       if (!t || seen.has(k)) return;
+      if (!sourceAcceptsQuery(t, scopes, region)) return;
       if (isExtra && coveredBy(t, out)) return;
       if (titleGate({ title: t }, cfg, cv).verdict === "off") {
         skipped.add(t);
@@ -1416,11 +1500,11 @@ function applyQueryOverrides(
 
   for (const pc of Object.values(cfg.portals ?? {})) {
     if (!pc?.enabled) continue;
-    pc.queries = merge(pc.queries);
+    pc.queries = merge(pc.queries, pc.scopes, pc.region);
   }
   for (const sc of Object.values(cfg.apiSources ?? {})) {
     if (!sc?.enabled) continue;
-    sc.queries = merge(sc.queries);
+    sc.queries = merge(sc.queries, sc.scopes, sc.region);
   }
   return [...skipped];
 }
@@ -1540,7 +1624,7 @@ async function main() {
 
   // Smart Search adds the CV's own terms to the typed/expanded terms; it does
   // not replace them. The same title gate filters both lists before scraping.
-  const skippedQueries = applyQueryOverrides(cfg, queryOverride, cvTerms, cvAlign);
+  const skippedQueries = applyQueryOverrides(cfg, queryOverride, cvExtra, cvAlign);
   if (queryOverride) console.log(`Ad-hoc queries: ${queryOverride.join(", ")}`);
   if (skippedQueries.length) {
     console.log(`Skipped queries the title gate would reject: ${skippedQueries.join(", ")}`);
@@ -1612,9 +1696,9 @@ async function main() {
    * pan-European remote roles.
    */
   const COUNTRY_HINTS: [RegExp, string][] = [
-    [/poland|polska|krak[oó]w|warsaw|warszawa|wroc[lł]aw|gda[nń]sk|pozna[nń]|katowice/i, "PL"],
-    [/germany|deutschland|berlin|munich|m[uü]nchen|hamburg|frankfurt|cologne|k[oö]ln/i, "DE"],
-    [/netherlands|holland|amsterdam|rotterdam|utrecht|eindhoven|the hague|den haag/i, "NL"],
+    [/\bpoland\b|\bpolska\b|krak[oó]w|warsaw|warszawa|wroc[lł]aw|gda[nń]sk|pozna[nń]|katowice/i, "PL"],
+    [/\bgermany\b|\bdeutschland\b|berlin|munich|m[uü]nchen|hamburg|frankfurt|cologne|k[oö]ln/i, "DE"],
+    [/\bnetherlands\b|\bholland\b|amsterdam|rotterdam|utrecht|eindhoven|the hague|den haag/i, "NL"],
   ];
 
   const deriveCountry = (declared: string[] | undefined, region: string, location: string) => {
@@ -2022,9 +2106,14 @@ async function main() {
     }
 
     const prevPath = join(DATA, "jobs.json");
-    if (existsSync(prevPath) && !cvTerms.length) {
+    const currentCv = readCvMeta();
+    if (existsSync(prevPath)) {
       try {
         const prev = JSON.parse(readFileSync(prevPath, "utf8"));
+        // Only carry forward when the same CV is still active; switching to a
+        // different person's CV starts fresh rather than mixing profiles.
+        const sameCv = !prev.cv?.storedAs || !currentCv?.storedAs || prev.cv.storedAs === currentCv.storedAs;
+        if (sameCv) {
         const seenUrls = new Set(all.map((j) => canonKey(j.url)));
         const byIdentity = new Map(all.filter((j) => j.identity).map((j) => [j.identity!, j]));
         const kept: Job[] = [];
@@ -2065,6 +2154,7 @@ async function main() {
         all = [...all, ...kept].sort(
           (a, b) => Number(b.isNew) - Number(a.isNew) || b.score - a.score,
         );
+        }
       } catch (e) {
         console.log(`[carry] previous payload unreadable, writing this run's results only: ${e}`);
       }
@@ -2173,6 +2263,11 @@ async function rescore() {
   const cvAlign = await loadCvAlignment(cfg);
   const before: Job[] = payload.jobs ?? [];
 
+  const localMarketPortals = new Set([
+    ...Object.entries(cfg.portals).filter(([, v]) => v.localMarket).map(([k]) => k),
+    ...Object.entries(cfg.apiSources ?? {}).filter(([, v]) => v.localMarket).map(([k]) => k),
+  ]);
+
   const kept: Job[] = [];
   const byIdentity = new Map<string, Job>();
   const dropped: Record<string, string[]> = {};
@@ -2182,6 +2277,13 @@ async function rescore() {
     if (!verdict.keep) {
       (dropped[verdict.reject!] ??= []).push(`${j.title} (${j.portal})`);
       continue;
+    }
+    if (j.region === "EU" && !localMarketPortals.has(j.portal)) {
+      const gate = euEligible({ ...j, description: j.euEvidence ?? "" }, cfg);
+      if (!gate.ok) {
+        (dropped["eu-ineligible"] ??= []).push(`${j.title} (${j.portal})`);
+        continue;
+      }
     }
     const identity = j.identity || jobIdentity(j.company, j.title);
     const twin = identity ? byIdentity.get(identity) : undefined;
@@ -2243,6 +2345,8 @@ export {
   applyQueryOverrides,
   addSearchedTitles,
   configureCvSearch,
+  euEligible,
+  queryLanguage,
   loadConfig,
   buildCvAlignment,
 };

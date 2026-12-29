@@ -160,15 +160,17 @@
     const titleWords = new Set(['network', 'networking']);
     for (const w of roleWords) titleWords.add(w);
     for (const s of map.modifiers || []) words(s).forEach((w) => titleWords.add(w));
+    const familyWords = new Set();
     for (const fam of families) {
       for (const m of fam.members) {
         for (const w of m) {
+          familyWords.add(w);
           if (longRoleWords.some((r) => w.endsWith(r))) titleWords.add(w);
         }
       }
     }
 
-    vocab = { expand, long, phraseExpand, spellings, swaps, families, titleWords, titleList: [...titleWords] };
+    vocab = { expand, long, phraseExpand, spellings, swaps, families, familyWords, titleWords, titleList: [...titleWords] };
   }
 
   function spellingVariants(seq) {
@@ -207,6 +209,7 @@
   }
 
   const corpusCache = new WeakMap();
+  const bucketCache = new WeakMap();
 
   /** Every word present in a list of jobs - the dictionary for typo fixes. */
   function corpus(jobs) {
@@ -217,6 +220,23 @@
       corpusCache.set(jobs, set);
     }
     return set;
+  }
+
+  /** Words of `dict` grouped by first letter, so typo lookup scans ~1/20th of the corpus. */
+  function bucketsFor(dict) {
+    let byFirst = bucketCache.get(dict);
+    if (!byFirst) {
+      byFirst = new Map();
+      for (const w of dict) {
+        if (!/^[a-z]+$/.test(w)) continue;
+        const c = w[0];
+        let arr = byFirst.get(c);
+        if (!arr) { arr = []; byFirst.set(c, arr); }
+        arr.push(w);
+      }
+      bucketCache.set(dict, byFirst);
+    }
+    return byFirst;
   }
 
   // ---- matching ------------------------------------------------------------
@@ -262,11 +282,12 @@
    *  "engineer", not "engine". */
   function typoFixes(word, dict) {
     if (word.length < 5 || !/^[a-z]+$/.test(word) || !dict) return [];
+    if (dict.has(word)) return [];
     for (const w of dict) if (wordHit(w, word, true)) return [];
     const max = word.length >= 9 ? 2 : 1;
     const found = [];
-    for (const w of dict) {
-      if (w[0] !== word[0] || !/^[a-z]+$/.test(w)) continue;
+    const candidates = bucketsFor(dict).get(word[0]) || [];
+    for (const w of candidates) {
       const d = editDistance(word, w, max);
       if (d <= max) found.push([d, w]);
     }
@@ -329,7 +350,7 @@
       const exp = vocab.long.get(w) || (singular && vocab.long.get(singular));
       let seq = exp;
       if (!seq) {
-        const known = (x) => vocab.families.some((f) => f.members.some((m) => m.includes(x)));
+        const known = (x) => vocab.familyWords.has(x);
         if (singular && known(singular)) seq = [singular];
         else if (known(w)) seq = [w];
         else {

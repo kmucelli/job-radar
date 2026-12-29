@@ -2833,10 +2833,12 @@
         }
 
         // Form bindings
+        let textDebounceTimer = null;
         const bindInput = (id, prop, isCheckbox = false) => {
           const el = document.getElementById(id);
           if (!el) return;
           el.addEventListener('change', (e) => {
+            if (textDebounceTimer && prop === 'text') { clearTimeout(textDebounceTimer); textDebounceTimer = null; }
             filters[prop] = isCheckbox ? e.target.checked : e.target.value;
             saveFilters();
             updateJobsList();
@@ -2844,6 +2846,15 @@
           if (!isCheckbox && el.tagName === 'INPUT') {
             el.addEventListener('input', (e) => {
               filters[prop] = e.target.value;
+              if (prop === 'text') {
+                if (textDebounceTimer) clearTimeout(textDebounceTimer);
+                textDebounceTimer = setTimeout(() => {
+                  textDebounceTimer = null;
+                  saveFilters();
+                  updateJobsList();
+                }, 80);
+                return;
+              }
               saveFilters();
               updateJobsList();
             });

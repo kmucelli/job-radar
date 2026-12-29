@@ -22,6 +22,8 @@ import {
   loadConfig,
   buildCvAlignment,
   configureCvSearch,
+  euEligible,
+  queryLanguage,
 } from "./scrape-daily.ts";
 
 const cfg = loadConfig();
@@ -468,9 +470,10 @@ describe("generic role titles need domain evidence", () => {
 
   test("an expansion with no domain evidence is rejected", () => {
     const c = contract(["solution engineer"]);
-    for (const title of ["Data Solution Architect (f/m/x)", "AI Solutions Engineer", "Konsultant techniczny ERP", "IT Senior Solution Architect – Hybrid Cloud & Infrastructure"]) {
+    for (const title of ["Data Solution Architect (f/m/x)", "AI Solutions Engineer", "IT Senior Solution Architect – Hybrid Cloud & Infrastructure"]) {
       expect(assessJob({ title, description: "Azure, Databricks, Power BI, stakeholder workshops." }, c, null).reject).toBe("no-evidence");
     }
+    expect(assessJob({ title: "Konsultant techniczny ERP", description: "SAP S/4HANA." }, c, null).reject).toBe("off-domain");
   });
 
   test("the same expansion is kept when the advert is about networking", () => {
@@ -486,7 +489,8 @@ describe("generic role titles need domain evidence", () => {
 
   test("a generic CV role title needs evidence, a specific or domain one does not", () => {
     const c = contract([]);
-    expect(assessJob({ title: "Consulting Engineer – SAP", description: "SAP S/4HANA finance." }, c, null).reject).toBe("no-evidence");
+    expect(assessJob({ title: "Consulting Engineer – SAP", description: "SAP S/4HANA finance." }, c, null).reject).toBe("off-domain");
+    expect(assessJob({ title: "Consulting Engineer", description: "Stakeholder workshops and budgeting." }, c, null).reject).toBe("no-evidence");
     expect(assessJob({ title: "Consulting Engineer", description: "Cisco ACI and Nexus data center networks." }, c, null).reject).toBeNull();
     // LinkedIn returns titles only: the CV's own specific title must not need a description.
     expect(assessJob({ title: "Technical Consulting Engineer" }, c, null).verdict).toBe("on");
@@ -508,5 +512,73 @@ describe("generic role titles need domain evidence", () => {
     expect(c.scoring.positive["solution engineer"]).toBe(40);
     expect(c.scoring.positive["solution architect"]).toBe(20);
     expect(c.scoring.supportingTerms).toContain("solution architect");
+  });
+
+  test("configureCvSearch preserves negative penalties (intern/junior) and CV-filtered off-domain vetoes", () => {
+    const c = contract([]);
+    expect(assessJob({ title: "Technical Sales Intern - Summer Internship - Germany", description: "Cisco networking" }, c, null).reject).not.toBeNull();
+    expect(assessJob({ title: "Senior Fullstack Engineer", description: "networking and data center" }, c, null).reject).toBe("off-domain");
+    expect(assessJob({ title: "Senior Backend Engineer, Cloud Platform", description: "networking, routing" }, c, null).reject).toBe("off-domain");
+  });
+});
+
+describe("market-scoped query routing & deduplication", () => {
+  test("detects native PL/DE/NL queries and leaves English queries unscoped", () => {
+    expect(queryLanguage("architekt sieci")).toBe("pl");
+    expect(queryLanguage("inzynier sprzedazy")).toBe("pl");
+    expect(queryLanguage("netzwerkarchitekt")).toBe("de");
+    expect(queryLanguage("vertriebsingenieur")).toBe("de");
+    expect(queryLanguage("netwerkarchitect")).toBe("nl");
+    expect(queryLanguage("network architect")).toBeNull();
+    expect(queryLanguage("data center network engineer")).toBeNull();
+  });
+
+  test("routes native-language queries only to their matching market and deduplicates hyphen/space variants", () => {
+    const c = structuredClone(cfg);
+    c.portals = {
+      pl: { ...c.portals.pracuj, enabled: true, region: "PL", scopes: ["PL"], queries: [] },
+      de: { ...c.portals.linkedinDe, enabled: true, region: "EU", scopes: ["DE"], queries: [] },
+      nl: { ...c.portals.linkedinNl, enabled: true, region: "EU", scopes: ["NL"], queries: [] },
+      eu: { ...c.portals.linkedinEu, enabled: true, region: "EU", scopes: ["EU"], queries: [] },
+    };
+    c.apiSources = {};
+    applyQueryOverrides(
+      c,
+      [
+        "network architect",
+        "pre-sales network engineer",
+        "pre sales network engineer",
+        "architekt sieci",
+        "netzwerkarchitekt",
+        "netwerkarchitect",
+      ],
+      [],
+    );
+    expect(c.portals.pl.queries).toEqual(["network architect", "pre-sales network engineer", "architekt sieci"]);
+    expect(c.portals.de.queries).toEqual(["network architect", "pre-sales network engineer", "netzwerkarchitekt"]);
+    expect(c.portals.nl.queries).toEqual(["network architect", "pre-sales network engineer", "netwerkarchitect"]);
+    expect(c.portals.eu.queries).toEqual(["network architect", "pre-sales network engineer"]);
+  });
+});
+
+describe("euEligible — strict remote-from-Poland gate", () => {
+  test("rejects non-EU locations in title even when description mentions europe/remote", () => {
+    expect(euEligible({ title: "Senior Solutions Engineer (Singapore, Remote)", location: "Poland, Europe", description: "Remote in Europe" }, cfg).ok).toBe(false);
+    expect(euEligible({ title: "Sales / Systems Engineer (Virtual, Other, United Kingdom)", location: "Poland, Europe", description: "EMEA" }, cfg).ok).toBe(false);
+    expect(euEligible({ title: "Senior Solutions Architect (remote on the east coast)", location: "Europe", description: "remote" }, cfg).ok).toBe(false);
+    expect(euEligible({ title: "Sales Engineer - DACH", location: "Austria, Germany, Switzerland", description: "fully remote" }, cfg).ok).toBe(false);
+  });
+
+  test("rejects structured location restrictions that exclude Poland", () => {
+    expect(euEligible({ title: "Cloud Performance Engineer", location: "London, UK", description: "fully remote" }, cfg).ok).toBe(false);
+    expect(euEligible({ title: "Sales Engineer, EMEA", location: "Denmark, Portugal, UK", description: "EMEA remote" }, cfg).ok).toBe(false);
+    expect(euEligible({ title: "Enterprise Solutions Engineer", location: "Germany, United Kingdom", description: "EMEA" }, cfg).ok).toBe(false);
+  });
+
+  test("keeps genuine EU-remote and Poland-eligible roles", () => {
+    expect(euEligible({ title: "Senior Network Engineer", location: "Europe (45 countries, incl. Poland)", description: "Remote in Europe" }, cfg).ok).toBe(true);
+    expect(euEligible({ title: "Network Automation Engineer", location: "Worldwide", description: "100% remote" }, cfg).ok).toBe(true);
+    // Worldwide Himalayas country lists include Poland alongside Singapore/US — must stay eligible.
+    expect(euEligible({ title: "Network Automation Engineer, GPU Cloud Infrastructure", location: "Germany, Poland, Singapore, United States", description: "EMEA remote" }, cfg).ok).toBe(true);
   });
 });

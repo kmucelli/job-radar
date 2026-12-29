@@ -26,7 +26,7 @@ export const MAX_EXPANSIONS = 12;
 
 /** Version of the expansion logic. The dashboard keeps previews in the browser
  *  and refreshes the ones produced by an older engine. */
-export const EXPAND_ENGINE = 2;
+export const EXPAND_ENGINE = 3;
 
 /** Native-language titles added per language, ON TOP of MAX_EXPANSIONS. Only
  *  the ones matching the run's scope are searched, so they do not multiply the
@@ -545,10 +545,20 @@ export function expandQuery(query: string, opts: { max?: number; scope?: string 
   // --- 9. Spelling variants of what we have (low priority) -----------------
   // Below every distinct title: a second spelling of one title finds less than
   // a different title would, so it only fills slots that are left over.
+  // Skip variants that differ only by hyphen vs space ("pre-sales" vs "pre sales"):
+  // job-board search engines tokenise hyphens as spaces, so those are duplicate HTTP calls.
+  const hyphenFold = (s: string) => s.replace(/-/g, " ").replace(/\s+/g, " ").trim();
+  const seenFolded = new Set(Array.from(candidates.keys(), hyphenFold));
   for (const c of Array.from(candidates.values())) {
     for (const [canonical, variants] of Object.entries(ctx.map.spellings ?? {})) {
       if (!c.e.term.includes(canonical)) continue;
-      for (const v of variants) offer(c.e.term.replace(canonical, normalize(v)), Math.min(c.score, 40) - 15, `spelling of "${canonical}"`, "spelling");
+      for (const v of variants) {
+        const next = c.e.term.replace(canonical, normalize(v));
+        const folded = hyphenFold(next);
+        if (seenFolded.has(folded)) continue;
+        seenFolded.add(folded);
+        offer(next, Math.min(c.score, 40) - 15, `spelling of "${canonical}"`, "spelling");
+      }
     }
   }
 

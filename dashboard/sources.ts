@@ -185,30 +185,39 @@ export function parseBulldogjobPage(html: string): RawJob[] {
  * so it is queried by its own filter segments instead — "role,administrator",
  * "skills,Cisco" — and the title gate decides relevance as for every source.
  */
-export async function fetchBulldogjob(endpoint: string, filters: string[], gapMs = 1000): Promise<SourceResult> {
+export async function fetchBulldogjob(endpoint: string, filters: string[], gapMs = 300, concurrency = 3): Promise<SourceResult> {
   const base = endpoint.replace(/\/+$/, "");
   const out: RawJob[] = [];
   const seen = new Set<string>();
   let error: string | undefined;
 
-  for (const filter of filters) {
-    // "skills,Palo Alto/city,Kraków" → keys kept as-is, values percent-encoded.
-    const path = filter
-      .split("/")
-      .map((seg) => {
-        const [key, ...values] = seg.split(",");
-        return [key.trim(), ...values.map((v) => encodeURIComponent(v.trim()))].join(",");
-      })
-      .join("/");
-    try {
-      const r = await request(`${base}/${path}`, { headers: { Accept: "text/html" } });
-      if (r.ok) addUnique(out, seen, parseBulldogjobPage(r.text));
-      else error = `HTTP ${r.status} on ${filter}`;
-    } catch (e) {
-      error = `${filter}: ${msg(e)}`;
-    }
-    await sleep(gapMs);
-  }
+  let next = 0;
+  const lanes = Math.max(1, Math.min(concurrency, filters.length));
+  await Promise.all(
+    Array.from({ length: lanes }, async () => {
+      while (true) {
+        const i = next++;
+        if (i >= filters.length) return;
+        const filter = filters[i];
+        // "skills,Palo Alto/city,Kraków" → keys kept as-is, values percent-encoded.
+        const path = filter
+          .split("/")
+          .map((seg) => {
+            const [key, ...values] = seg.split(",");
+            return [key.trim(), ...values.map((v) => encodeURIComponent(v.trim()))].join(",");
+          })
+          .join("/");
+        try {
+          const r = await request(`${base}/${path}`, { headers: { Accept: "text/html" } });
+          if (r.ok) addUnique(out, seen, parseBulldogjobPage(r.text));
+          else error = `HTTP ${r.status} on ${filter}`;
+        } catch (e) {
+          error = `${filter}: ${msg(e)}`;
+        }
+        if (gapMs > 0 && next < filters.length) await sleep(gapMs);
+      }
+    }),
+  );
   return { results: out, error };
 }
 
