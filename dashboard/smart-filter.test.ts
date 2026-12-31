@@ -162,4 +162,28 @@ describe("with keyword-map.json", () => {
     expect(m.explain.join(" ")).toContain("also matches");
     expect(JOBS.filter(m.test).map((j) => j.title)).toContain("IT Network Administrator (m/w/d)");
   });
+
+  test("OR and | operators match union of branches", () => {
+    const hits1 = titles("zscaler OR wroclaw");
+    expect(hits1).toContain("Sr. Staff Network Engineer");
+    expect(hits1).toContain("Remote AI & Automation Engineer");
+    expect(hits1).not.toContain("Network Engineer");
+
+    const hits2 = titles("k8s | zscaler");
+    expect(hits2).toContain("Senior DevOps Engineer");
+    expect(hits2).toContain("Sr. Staff Network Engineer");
+  });
+
+  test("score() ranks title hits above company and skill hits", () => {
+    const pool = [
+      job("Cloud Architect", { technologies: ["Kubernetes"], company: "Acme" }),
+      job("Kubernetes Engineer", { company: "Acme" }),
+      job("Systems Engineer", { company: "Kubernetes Corp" }),
+    ];
+    const m = SmartFilter.compile("kubernetes", pool);
+    const ranked = pool.filter(m.test).sort((a, b) => m.score(b) - m.score(a)).map((j) => j.title);
+    expect(ranked[0]).toBe("Kubernetes Engineer");
+    expect(m.score(pool[1])).toBeGreaterThan(m.score(pool[2]));
+    expect(m.score(pool[2])).toBeGreaterThan(m.score(pool[0]));
+  });
 });

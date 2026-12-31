@@ -976,11 +976,17 @@ function termMatches(hay: string, term: string): boolean {
  * "netzwerk" names "Netzwerkadministrator", "rechenzentrum" names
  * "Rechenzentrumsbetrieb". Short stems ("netz", "lan") stay whole-word.
  */
+const DOMAIN_TERM_RE = new Map<string, RegExp>();
 function domainTermMatches(hay: string, term: string): boolean {
   if (termMatches(hay, term)) return true;
   if (term.includes(" ") || term.length < 8) return false;
-  const esc = term.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?<![\\p{L}\\p{N}])${esc}`, "u").test(hay);
+  let re = DOMAIN_TERM_RE.get(term);
+  if (!re) {
+    const esc = term.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    re = new RegExp(`(?<![\\p{L}\\p{N}])${esc}`, "u");
+    DOMAIN_TERM_RE.set(term, re);
+  }
+  return re.test(hay);
 }
 
 /**
@@ -1104,6 +1110,16 @@ function buildCvAlignment(
   };
 }
 
+const SUPPORTING_CACHE = new WeakMap<object, Set<string>>();
+function getSupportingSet(cfg: Cfg): Set<string> {
+  let s = SUPPORTING_CACHE.get(cfg.scoring);
+  if (!s) {
+    s = new Set((cfg.scoring.supportingTerms ?? []).map((t) => t.toLowerCase()));
+    SUPPORTING_CACHE.set(cfg.scoring, s);
+  }
+  return s;
+}
+
 function scoreJob(raw: any, cfg: Cfg, cv: CvAlignment | null = null) {
   const title = String(raw.title ?? "").toLowerCase();
   const hay = [
@@ -1126,7 +1142,7 @@ function scoreJob(raw: any, cfg: Cfg, cv: CvAlignment | null = null) {
   /** Matched terms the CV also contains — the evidence behind the fit. */
   const cvMatched: string[] = [];
   const ca = cv ? cfg.scoring.cvAlignment : undefined;
-  const supporting = new Set((cfg.scoring.supportingTerms ?? []).map((t) => t.toLowerCase()));
+  const supporting = getSupportingSet(cfg);
 
   for (const [kw, base] of Object.entries(cfg.scoring.positive)) {
     if (!termHits(hay, kw, cfg)) continue;

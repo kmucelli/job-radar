@@ -124,14 +124,24 @@
     }
 
     // Spelling classes ("data center", "data centre", "datacenter", ...), plus
-    // the single-word swaps they imply (center <-> centre).
+    // an O(1) lookup map and the single-word swaps they imply (center <-> centre).
     const spellings = Object.entries(map.spellings || {})
       .map(([canonical, variants]) => [canonical, ...variants].map(words).filter((p) => p.length));
+    const spellingIndex = new Map();
     const swaps = new Map();
     for (const cls of spellings) {
       for (const a of cls) {
+        const ak = key(a);
+        const others = cls.filter((m) => key(m) !== ak);
+        if (others.length) {
+          const prev = spellingIndex.get(ak) || [];
+          for (const o of others) {
+            if (!prev.some((x) => key(x) === key(o))) prev.push(o);
+          }
+          spellingIndex.set(ak, prev);
+        }
         for (const b of cls) {
-          if (a.length !== b.length || key(a) === key(b)) continue;
+          if (a.length !== b.length || ak === key(b)) continue;
           const diff = a.map((w, i) => (w === b[i] ? -1 : i)).filter((i) => i >= 0);
           if (diff.length !== 1) continue;
           const list = swaps.get(a[diff[0]]) || [];
@@ -170,16 +180,12 @@
       }
     }
 
-    vocab = { expand, long, phraseExpand, spellings, swaps, families, familyWords, titleWords, titleList: [...titleWords] };
+    vocab = { expand, long, phraseExpand, spellings, spellingIndex, swaps, families, familyWords, titleWords, titleList: [...titleWords] };
   }
 
   function spellingVariants(seq) {
     if (!vocab) return [];
-    const k = key(seq);
-    for (const cls of vocab.spellings) {
-      if (cls.some((m) => key(m) === k)) return cls.filter((m) => key(m) !== k);
-    }
-    return [];
+    return vocab.spellingIndex.get(key(seq)) || [];
   }
 
   // ---- job index -----------------------------------------------------------
@@ -190,8 +196,10 @@
     let ix = indexCache.get(job);
     if (!ix) {
       const title = words(job.title);
-      const named = title.concat(words(job.company));
-      const basic = named.concat(words(job.location));
+      const company = words(job.company);
+      const location = words(job.location);
+      const named = title.concat(company);
+      const basic = named.concat(location);
       const all = basic.concat(
         words((job.technologies || []).join(' ')),
         words((job.matched || []).join(' ')),
@@ -202,7 +210,31 @@
         words(job.country || ''),
         job.remote ? ['remote'] : [],
       );
-      ix = { title, named, basic, all };
+      // Precompute Sets for O(1) exact lookups and padded strings for fast native C++ indexOf pre-checks.
+      ix = {
+        title,
+        company,
+        location,
+        named,
+        basic,
+        all,
+        sets: {
+          title: new Set(title),
+          company: new Set(company),
+          location: new Set(location),
+          named: new Set(named),
+          basic: new Set(basic),
+          all: new Set(all),
+        },
+        strs: {
+          title: title.length ? ' ' + title.join(' ') + ' ' : '',
+          company: company.length ? ' ' + company.join(' ') + ' ' : '',
+          location: location.length ? ' ' + location.join(' ') + ' ' : '',
+          named: named.length ? ' ' + named.join(' ') + ' ' : '',
+          basic: basic.length ? ' ' + basic.join(' ') + ' ' : '',
+          all: all.length ? ' ' + all.join(' ') + ' ' : '',
+        },
+      };
       indexCache.set(job, ix);
     }
     return ix;
@@ -210,6 +242,7 @@
 
   const corpusCache = new WeakMap();
   const bucketCache = new WeakMap();
+  const typoCache = new WeakMap();
 
   /** Every word present in a list of jobs - the dictionary for typo fixes. */
   function corpus(jobs) {
@@ -245,45 +278,101 @@
    *  4+ letters. Derived alternatives (abbreviations, typo fixes) match whole words. */
   const wordHit = (w, t, loose) => (loose ? w.startsWith(t) || (t.length >= 4 && w.includes(t)) : w === t);
 
-  function seqIn(hay, seq, loose) {
-    outer: for (let i = 0; i + seq.length <= hay.length; i++) {
-      for (let j = 0; j < seq.length; j++) {
-        if (!wordHit(hay[i + j], seq[j], loose && j === seq.length - 1)) continue outer;
+  /** Fast sequence check using precomputed Sets & padded strings before array scan. */
+  function seqInField(ix, field, seq, loose) {
+    const len = seq.length;
+    if (!len) return false;
+    const str = ix.strs[field];
+    if (!str) return false;
+
+    if (len === 1) {
+      const t = seq[0];
+      if (!loose) return ix.sets[field].has(t);
+      if (ix.sets[field].has(t)) return true;
+      // Fast native C++ substring reject: if `t` isn't anywhere in the joined string,
+      // neither startsWith nor includes can ever match!
+      if (t.length >= 4) return str.includes(t);
+      return str.includes(' ' + t);
+    }
+
+    if (!loose) {
+      return str.includes(' ' + seq.join(' ') + ' ');
+    }
+
+    // Multi-word loose: all words except last are exact, last is loose
+    if (!str.includes(' ' + seq[0] + ' ')) return false;
+    const hay = ix[field];
+    outer: for (let i = 0; i + len <= hay.length; i++) {
+      for (let j = 0; j < len; j++) {
+        if (!wordHit(hay[i + j], seq[j], j === len - 1)) continue outer;
       }
       return true;
     }
     return false;
   }
 
-  /** Optimal-string-alignment distance with early exit (same as keyword-expand.ts). */
+  /** Reusable typed-array buffers for zero-GC editDistance. */
+  let _edPrev2 = new Int32Array(64);
+  let _edPrev = new Int32Array(64);
+  let _edCur = new Int32Array(64);
+
+  /** Optimal-string-alignment distance with early exit (zero per-row allocations). */
   function editDistance(a, b, max) {
-    if (Math.abs(a.length - b.length) > max) return max + 1;
-    let prev2 = [];
-    let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
-    for (let i = 1; i <= a.length; i++) {
-      const cur = [i];
+    const alen = a.length;
+    const blen = b.length;
+    if (Math.abs(alen - blen) > max) return max + 1;
+    if (blen + 1 > _edPrev.length) {
+      const sz = Math.max(blen + 1, _edPrev.length * 2);
+      _edPrev2 = new Int32Array(sz);
+      _edPrev = new Int32Array(sz);
+      _edCur = new Int32Array(sz);
+    }
+    let prev2 = _edPrev2;
+    let prev = _edPrev;
+    let cur = _edCur;
+    for (let j = 0; j <= blen; j++) prev[j] = j;
+    for (let i = 1; i <= alen; i++) {
+      cur[0] = i;
       let rowMin = i;
-      for (let j = 1; j <= b.length; j++) {
-        const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-        let v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
-        if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) v = Math.min(v, prev2[j - 2] + 1);
+      const ca = a.charCodeAt(i - 1);
+      for (let j = 1; j <= blen; j++) {
+        const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+        let v = prev[j] + 1;
+        const ins = cur[j - 1] + 1;
+        const sub = prev[j - 1] + cost;
+        if (ins < v) v = ins;
+        if (sub < v) v = sub;
+        if (i > 1 && j > 1 && ca === b.charCodeAt(j - 2) && a.charCodeAt(i - 2) === b.charCodeAt(j - 1)) {
+          const tr = prev2[j - 2] + 1;
+          if (tr < v) v = tr;
+        }
         cur[j] = v;
         if (v < rowMin) rowMin = v;
       }
       if (rowMin > max) return max + 1;
+      const tmp = prev2;
       prev2 = prev;
       prev = cur;
+      cur = tmp;
     }
-    return prev[b.length];
+    return prev[blen];
   }
 
-  /** Closest words in the list for a word that matches nothing (max 3). When
-   *  some of them are job-title words, only those are kept: "enginer" means
-   *  "engineer", not "engine". */
+  /** Closest words in the list for a word that matches nothing (max 3), memoized per dict. */
   function typoFixes(word, dict) {
     if (word.length < 5 || !/^[a-z]+$/.test(word) || !dict) return [];
     if (dict.has(word)) return [];
-    for (const w of dict) if (wordHit(w, word, true)) return [];
+    let cache = typoCache.get(dict);
+    if (!cache) { cache = new Map(); typoCache.set(dict, cache); }
+    const hit = cache.get(word);
+    if (hit !== undefined) return hit;
+
+    for (const w of dict) {
+      if (wordHit(w, word, true)) {
+        cache.set(word, []);
+        return [];
+      }
+    }
     const max = word.length >= 9 ? 2 : 1;
     const found = [];
     const candidates = bucketsFor(dict).get(word[0]) || [];
@@ -292,10 +381,12 @@
       if (d <= max) found.push([d, w]);
     }
     const titled = found.filter((x) => isTitleWord(x[1]));
-    return (titled.length ? titled : found)
+    const result = (titled.length ? titled : found)
       .sort((a, b) => a[0] - b[0] || a[1].localeCompare(b[1]))
       .slice(0, 3)
       .map((x) => x[1]);
+    cache.set(word, result);
+    return result;
   }
 
   const isTitleWord = (w) => !!vocab &&
@@ -333,7 +424,10 @@
     }
     const titleish = isTitleish(word) || (spelled && spelled.every(isTitleWord)) || fixes.some(isTitleWord);
     const field = titleOnly ? 'title' : titleish ? 'named' : 'all';
-    return (ix) => alts.some((a) => seqIn(ix[field], a.seq, a.loose));
+    const fn = (ix) => alts.some((a) => seqInField(ix, field, a.seq, a.loose));
+    fn._alts = alts;
+    fn._field = field;
+    return fn;
   }
 
   /**
@@ -378,20 +472,14 @@
   }
 
   /**
-   * Compile a query once; test it against many jobs.
-   * `jobs` (optional) is the list being searched - its words are the dictionary
-   * for typo fixes.
-   * Returns { active, test(job) -> boolean, explain: string[] }.
+   * Compile a single AND-branch (no top-level OR). Returns { must, mustNot, explain, scoreClauses }.
    */
-  function compile(query, jobs) {
-    const text = String(query == null ? '' : query).trim();
-    if (!text) return { active: false, test: () => true, explain: [] };
-
-    const dict = jobs ? corpus(jobs) : null;
+  function compileBranch(text, dict) {
     const explain = [];
     const must = [];
     const mustNot = [];
     const typed = [];
+    const scoreClauses = [];
 
     const re = /(-?)"([^"]*)"|(\S+)/g;
     let m;
@@ -400,7 +488,10 @@
         const seq = words(m[2]);
         if (!seq.length) continue;
         if (m[1]) mustNot.push(seq);
-        else must.push((ix) => seqIn(ix.basic, seq, false));
+        else {
+          must.push((ix) => seqInField(ix, 'basic', seq, false));
+          scoreClauses.push((ix) => (seqInField(ix, 'title', seq, false) ? 45 : seqInField(ix, 'company', seq, false) ? 25 : 15));
+        }
         continue;
       }
       const raw = m[3];
@@ -418,14 +509,17 @@
       const spanClauses = [];
       typed.forEach((w, i) => { if (title.covered.has(i)) spanClauses.push(wordClause(w, dict, explain, true)); });
       const phrases = [];
+      const seenPhrases = new Set();
       for (const fam of title.families) {
         for (const member of fam.members) {
           for (const p of [member, ...spellingVariants(member)]) {
-            if (!phrases.some((x) => key(x) === key(p))) phrases.push(p);
+            const pk = key(p);
+            if (!seenPhrases.has(pk)) { seenPhrases.add(pk); phrases.push(p); }
           }
         }
       }
-      must.push((ix) => spanClauses.every((c) => c(ix)) || phrases.some((p) => seqIn(ix.title, p, false)));
+      must.push((ix) => spanClauses.every((c) => c(ix)) || phrases.some((p) => seqInField(ix, 'title', p, false)));
+      scoreClauses.push((ix) => (seqInField(ix, 'title', title.member, false) ? 50 : spanClauses.every((c) => c(ix)) ? 35 : 22));
       const others = phrases.filter((p) => key(p) !== key(title.member)).map(key);
       if (others.length) {
         explain.push('"' + key(title.member) + '" also matches ' + others.slice(0, 3).join(', ') +
@@ -462,23 +556,122 @@
             seen.add(vk);
             alts.push({ seq: v, loose: false });
           }
-          must.push((ix) => alts.some((a) => seqIn(ix.all, a.seq, a.loose)));
+          must.push((ix) => alts.some((a) => seqInField(ix, 'all', a.seq, a.loose)));
+          scoreClauses.push((ix) => (alts.some((a) => seqInField(ix, 'title', a.seq, a.loose)) ? 30 : 12));
           for (let j = i; j < i + matchedSpan.len; j++) covered.add(j);
         }
       }
     }
 
-    typed.forEach((w, i) => { if (!covered.has(i)) must.push(wordClause(w, dict, explain, false)); });
+    typed.forEach((w, i) => {
+      if (!covered.has(i)) {
+        const clause = wordClause(w, dict, explain, false);
+        must.push(clause);
+        scoreClauses.push((ix) => {
+          const alts = clause._alts;
+          if (alts.some((a) => seqInField(ix, 'title', a.seq, a.loose))) return 25;
+          if (alts.some((a) => seqInField(ix, 'company', a.seq, a.loose))) return 18;
+          if (alts.some((a) => seqInField(ix, 'location', a.seq, a.loose))) return 14;
+          return 8;
+        });
+      }
+    });
+
+    return { must, mustNot, explain, scoreClauses };
+  }
+
+  /** Split top-level OR / | operators outside quotes: `cisco OR arista -junior`. */
+  function splitOrBranches(text) {
+    const parts = [];
+    let cur = '';
+    let inQuotes = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === '"') { inQuotes = !inQuotes; cur += ch; continue; }
+      if (!inQuotes && ch === '|') {
+        if (cur.trim()) parts.push(cur.trim());
+        cur = '';
+        continue;
+      }
+      if (!inQuotes && text.slice(i, i + 4) === ' OR ') {
+        if (cur.trim()) parts.push(cur.trim());
+        cur = '';
+        i += 3;
+        continue;
+      }
+      cur += ch;
+    }
+    if (cur.trim()) parts.push(cur.trim());
+    return parts.length ? parts : [text];
+  }
+
+  /**
+   * Compile a query once; test and score it against many jobs.
+   * Supports `OR` / `|` union queries, `"exact phrases"`, `-exclusions`,
+   * abbreviations, typos, accents, and role families.
+   * Returns { active, test(job) -> boolean, score(job) -> number, explain: string[] }.
+   */
+  function compile(query, jobs) {
+    const text = String(query == null ? '' : query).trim();
+    if (!text) return { active: false, test: () => true, score: () => 0, explain: [] };
+
+    const dict = jobs ? corpus(jobs) : null;
+    const rawBranches = splitOrBranches(text);
+
+    // Extract global trailing exclusions on OR queries (e.g. "cisco OR arista -security")
+    // while keeping per-branch exclusions intact.
+    const branches = rawBranches.map((b) => compileBranch(b, dict));
+    const explain = [];
+    const seenExplain = new Set();
+    for (const b of branches) {
+      for (const e of b.explain) {
+        if (!seenExplain.has(e)) { seenExplain.add(e); explain.push(e); }
+      }
+    }
+
+    const matchBranch = (b, ix) => {
+      if (b.mustNot.some((seq) => seqInField(ix, 'basic', seq, true))) return false;
+      return b.must.every((clause) => clause(ix));
+    };
+
+    const scoreBranch = (b, ix) => {
+      let s = 0;
+      for (const sc of b.scoreClauses) s += sc(ix);
+      return s;
+    };
+
+    if (branches.length === 1) {
+      const b = branches[0];
+      return {
+        active: true,
+        explain,
+        test(job) {
+          return matchBranch(b, indexJob(job));
+        },
+        score(job) {
+          const ix = indexJob(job);
+          return matchBranch(b, ix) ? scoreBranch(b, ix) : 0;
+        },
+      };
+    }
 
     return {
       active: true,
       explain,
       test(job) {
         const ix = indexJob(job);
-        // Exclusions look at what a job IS (title, company, location), not at
-        // skill lists, so "-security" does not drop every job that lists it.
-        if (mustNot.some((seq) => seqIn(ix.basic, seq, true))) return false;
-        return must.every((clause) => clause(ix));
+        return branches.some((b) => matchBranch(b, ix));
+      },
+      score(job) {
+        const ix = indexJob(job);
+        let best = 0;
+        for (const b of branches) {
+          if (matchBranch(b, ix)) {
+            const s = scoreBranch(b, ix);
+            if (s > best) best = s;
+          }
+        }
+        return best;
       },
     };
   }

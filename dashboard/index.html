@@ -2422,6 +2422,11 @@
         lastLangHidden = langHidden;
         const effectiveSort = ((activeTab === 'Applied' || activeTab === 'Interview' || activeTab === 'Rejected') && filters.sort === 'score') ? 'appliedTime' : filters.sort;
 
+        const relScores = text && typeof text.score === 'function' ? new Map() : null;
+        if (relScores) {
+          for (const j of result) relScores.set(j, text.score(j));
+        }
+
         result.sort((a, b) => {
           if (effectiveSort === 'appliedTime') {
             const sa = stateFor(a);
@@ -2430,6 +2435,11 @@
             const tb = sb && sb.at ? new Date(sb.at).getTime() : 0;
             return tb - ta;
           } else if (effectiveSort === 'score') {
+            if (relScores) {
+              const ra = relScores.get(a) || 0;
+              const rb = relScores.get(b) || 0;
+              if (rb !== ra) return rb - ra;
+            }
             return (b.score || 0) - (a.score || 0);
           } else if (effectiveSort === 'date') {
             const da = a.date ? new Date(a.date).getTime() : 0;
@@ -2852,7 +2862,7 @@
                   textDebounceTimer = null;
                   saveFilters();
                   updateJobsList();
-                }, 80);
+                }, 40);
                 return;
               }
               saveFilters();

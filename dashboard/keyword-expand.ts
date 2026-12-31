@@ -264,10 +264,29 @@ interface PreparedGroup {
   members: string[][];
 }
 
+interface AbbrRule {
+  abbr: string;
+  full: string;
+  isTech: boolean;
+  testRe: RegExp;
+  replaceRe: RegExp;
+}
+
+interface SpellingRule {
+  canonical: string;
+  variants: string[];
+}
+
 interface Prepared {
   map: KeywordMap;
   /** Every word in keyword-map.json: the dictionary for typo and plural fixes. */
   vocab: Set<string>;
+  /** Alpha-only vocab words bucketed by first letter for O(|V|/20) typo lookup. */
+  vocabBuckets: Map<string, string[]>;
+  /** Pre-compiled abbreviation rules (avoids per-call RegExp compilation). */
+  abbrRules: AbbrRule[];
+  /** Pre-normalized, length-sorted spelling rules. */
+  spellingRules: SpellingRule[];
   roleNouns: Set<string>;
   /** Role nouns long enough to recognise inside compounds ("netzwerkadministrator"). */
   longRoleNouns: string[];
@@ -320,15 +339,44 @@ function prepare(): Prepared {
     return { name: g._group, terms: g.terms.map(normalize), native, members: everything.map(tokens) };
   });
 
+  const vocabBuckets = new Map<string, string[]>();
+  for (const v of vocab) {
+    if (v.length < 4 || !/^[a-z]+$/.test(v)) continue;
+    const c = v[0];
+    let arr = vocabBuckets.get(c);
+    if (!arr) { arr = []; vocabBuckets.set(c, arr); }
+    arr.push(v);
+  }
+
+  const tech = new Set((map.techAcronyms ?? []).map(normalize));
+  const abbrRules: AbbrRule[] = Object.entries(map.abbreviations ?? {}).map(([abbr, full]) => {
+    const esc = abbr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return {
+      abbr,
+      full,
+      isTech: tech.has(abbr),
+      testRe: new RegExp(`(^|[\\s-])${esc}([\\s-]|$)`),
+      replaceRe: new RegExp(`(^|[\\s-])${esc}([\\s-]|$)`, "g"),
+    };
+  });
+
+  const spellingRules: SpellingRule[] = Object.entries(map.spellings ?? {}).map(([canonical, variants]) => ({
+    canonical,
+    variants: [...variants].map(normalize).sort((a, b) => b.length - a.length),
+  }));
+
   const roleNouns = new Set((map.roleNouns ?? []).map(normalize));
   prepared = {
     map,
     vocab,
+    vocabBuckets,
+    abbrRules,
+    spellingRules,
     roleNouns,
     longRoleNouns: [...roleNouns].filter((r) => r.length >= 6),
     generic: new Set([...roleNouns, ...(map.modifiers ?? []).flatMap(tokens), ...STOP]),
     certs: new Set((map.certifications ?? []).map(normalize)),
-    tech: new Set((map.techAcronyms ?? []).map(normalize)),
+    tech,
     modifiers: (map.modifiers ?? []).map(normalize).sort((a, b) => b.length - a.length),
     groups,
     titles: new Set(groups.flatMap((g) => g.members.map((m) => m.join(" ")))),
@@ -348,9 +396,8 @@ function correctWord(word: string, ctx: Prepared): { to: string; why: "plural" |
   let best = "";
   let bestDistance = max + 1;
   let tie = false;
-  for (const v of ctx.vocab) {
-    // Typos rarely hit the first letter; requiring it avoids "fixing" unrelated words.
-    if (v[0] !== word[0] || v.length < 4 || !/^[a-z]+$/.test(v)) continue;
+  const bucket = ctx.vocabBuckets.get(word[0]) ?? [];
+  for (const v of bucket) {
     const d = editDistance(word, v, max);
     if (d > max) continue;
     if (d < bestDistance) { best = v; bestDistance = d; tie = false; }
@@ -375,11 +422,11 @@ function correctQuery(norm: string, ctx: Prepared): { text: string; reason: stri
 function expandAbbreviations(s: string, ctx: Prepared, titleOnly: boolean): { text: string; used: string[] } {
   let out = s;
   const used: string[] = [];
-  for (const [abbr, full] of Object.entries(ctx.map.abbreviations ?? {})) {
-    if (titleOnly && ctx.tech.has(abbr)) continue;
-    if (!hasWord(out, abbr)) continue;
-    out = replaceWord(out, abbr, full);
-    used.push(`"${abbr}" = "${full}"`);
+  for (const rule of ctx.abbrRules) {
+    if (titleOnly && rule.isTech) continue;
+    if (!rule.testRe.test(out)) continue;
+    out = out.replace(rule.replaceRe, `$1${rule.full}$2`);
+    used.push(`"${rule.abbr}" = "${rule.full}"`);
   }
   return { text: normalize(out), used };
 }
@@ -388,11 +435,10 @@ function expandAbbreviations(s: string, ctx: Prepared, titleOnly: boolean): { te
 function canonicalSpelling(s: string, ctx: Prepared): { text: string; used: string[] } {
   let out = s;
   const used: string[] = [];
-  for (const [canonical, variants] of Object.entries(ctx.map.spellings ?? {})) {
-    for (const v of [...variants].sort((a, b) => b.length - a.length)) {
-      const nv = normalize(v);
+  for (const rule of ctx.spellingRules) {
+    for (const nv of rule.variants) {
       if (!out.includes(nv)) continue;
-      out = out.replace(nv, canonical);
+      out = out.replace(nv, rule.canonical);
       used.push(`spelling of "${nv}"`);
     }
   }
@@ -450,6 +496,9 @@ const NOT_REAPPLIED = new Set(["head of"]);
  * `scope` limits the native-language titles to that market; omit it to get all
  * of them (the dashboard preview does, and filters by scope when it runs).
  */
+const EXPAND_CACHE = new Map<string, ExpandResult>();
+const EXPAND_CACHE_MAX = 512;
+
 export function expandQuery(query: string, opts: { max?: number; scope?: string } = {}): ExpandResult {
   const ctx = prepare();
   const max = opts.max ?? MAX_EXPANSIONS;
@@ -457,6 +506,12 @@ export function expandQuery(query: string, opts: { max?: number; scope?: string 
   const norm = normalize(original);
   if (!norm) {
     return { query: original, normalized: "", terms: [], all: [], truncated: false, engine: EXPAND_ENGINE };
+  }
+
+  const cacheKey = `${norm}\0${max}\0${opts.scope ?? ""}`;
+  const cached = EXPAND_CACHE.get(cacheKey);
+  if (cached) {
+    return { ...cached, query: original, terms: [...cached.terms], all: [...cached.all] };
   }
 
   const candidates = new Map<string, { e: Expansion; score: number; order: number }>();
@@ -598,7 +653,7 @@ export function expandQuery(query: string, opts: { max?: number; scope?: string 
   }
 
   const terms = [...kept, ...native];
-  return {
+  const result: ExpandResult = {
     query: original,
     normalized: norm,
     terms,
@@ -606,6 +661,12 @@ export function expandQuery(query: string, opts: { max?: number; scope?: string 
     truncated: ranked.length > max,
     engine: EXPAND_ENGINE,
   };
+  if (EXPAND_CACHE.size >= EXPAND_CACHE_MAX) {
+    const oldest = EXPAND_CACHE.keys().next().value;
+    if (oldest !== undefined) EXPAND_CACHE.delete(oldest);
+  }
+  EXPAND_CACHE.set(cacheKey, result);
+  return { ...result, terms: [...result.terms], all: [...result.all] };
 }
 
 /** Expand several queries and merge, preserving order and removing duplicates. */
